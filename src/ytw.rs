@@ -16,9 +16,10 @@ use serde_json::{json, Value};
 use crate::util::{command, find_bin};
 
 const SCRIPT: &str = r#"
-import sys, json, select
+import sys, json, select, time
 sys.path.insert(0, sys.argv[1])  # yt-dlp из ~/.local/bin — zip-архив, импортируется прямо из него
 import yt_dlp
+from yt_dlp.cookies import load_cookies
 # подготовленный плеер YouTube — в кеш на диск: без этого JS-разбор подписи шёл ~25 с на каждый трек, с ним ~5
 try:
     from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
@@ -32,14 +33,35 @@ idle = float(sys.argv[2])
 # перестанет работать — останется ожидание по available_at или обычный путь ниже. Похожий adPlaybackContext.pyv
 # не брать: он тоже без рекламы, но отдаёт только начало файла (дальше 403)
 FAST = 'youtube:player_client=tv_samsung;player_skip=webpage,configs,initial_data'
-cache = {}
+cache, stamp = {}, {}
 def ydl(args, fast, noads=False):
     k = (tuple(args), fast, noads)
     if k not in cache:
         o = yt_dlp.parse_options(list(args) + (['--extractor-args', FAST + (';player_params=2AMB' if noads else '')] if fast else []) + ['-f', 'bestaudio/best', '--no-playlist', '-q', '--no-warnings', '--no-progress']).ydl_opts
         o['logger'] = Quiet()
         cache[k] = yt_dlp.YoutubeDL(o)
+        stamp[k] = time.time()
+    elif time.time() - stamp.get(k, 0) > 300:
+        fresh(cache[k])
+        stamp[k] = time.time()
     return cache[k]
+def fresh(d):
+    # куки из браузера читаются один раз, а YouTube их меняет: в ответах стирает LOGIN_INFO, и yt-dlp
+    # считает, что входа нет, — снова «докажи, что не бот», хотя в браузере вход живой. Перечитываем
+    # в ту же банку: обработчики запросов держат ссылку именно на неё
+    spec = d.params.get('cookiesfrombrowser')
+    if not spec:
+        return
+    try:
+        new = load_cookies(None, spec, d)
+    except Exception:
+        return
+    jar = d.cookiejar
+    jar.clear()
+    for c in new:
+        jar.set_cookie(c)
+def bot(e):
+    return 'not a bot' in e or 'Sign in to confirm' in e
 class Quiet:
     def debug(self, m): pass
     info = warning = debug
@@ -70,9 +92,13 @@ while True:
             # music.youtube.com тянет ещё и клиент web_music — лишний запрос; звук тот же
             got[u] = take(ydl(req['args'], True, req.get('noads', True)).extract_info(u.replace('//music.youtube.com/', '//www.youtube.com/'), download=False))
         except Exception as e:
-            if 'not a bot' in str(e) or 'Sign in to confirm' in str(e):
-                errs[u] = str(e)
-                continue
+            if bot(str(e)):
+                # без кук обычный путь упрётся в то же самое — куки подключит плеер
+                if '--cookies-from-browser' not in req['args']:
+                    errs[u] = str(e)
+                    continue
+                # с куками: свежие из браузера и обычный путь — со страницей и Data Sync ID аккаунта
+                stamp.clear()
             try:
                 got[u] = take(ydl(req['args'], False).extract_info(u, download=False))
             except Exception as e:

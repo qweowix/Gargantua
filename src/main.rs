@@ -105,6 +105,7 @@ fn open_url(url: &str) {
 }
 
 const SRCS: [Src; 3] = [Src::Yt, Src::Sc, Src::Ya];
+const RESTART_SECS: f64 = 10.0; // перемотка ближе к началу — трек слушают заново
 const THEMES: i32 = 15; // столько тем в Theme (ui/app.slint); следующий слот — цвета из обложки
 
 // геометрия строк lyrics: должна совпадать с ui/app.slint (LyrRow height / spacing)
@@ -2820,6 +2821,10 @@ impl App {
         if let Some(p) = &self.player {
             p.send(Cmd::Seek(s));
         }
+        // уже засчитанный трек отмотали в начало — это новое прослушивание (а перемотка к припеву — нет)
+        if s < RESTART_SECS && self.listened >= self.listen_need() {
+            self.listened = 0.0;
+        }
         self.pos = s;
         self.pos_at = Instant::now();
         self.lyr_shown = s;
@@ -3121,7 +3126,7 @@ impl App {
         if dt > 2.0 {
             return; // висели или спали — это не слушание
         }
-        let need = if self.dur > 0.0 { (self.dur * 0.5).min(30.0) } else { 30.0 };
+        let need = self.listen_need();
         if self.listened < need && self.listened + dt >= need {
             self.stats.play(t);
             let t = t.clone();
@@ -3133,6 +3138,10 @@ impl App {
             self.stats.save();
             self.stats_saved = now;
         }
+    }
+
+    fn listen_need(&self) -> f64 {
+        if self.dur > 0.0 { (self.dur * 0.5).min(30.0) } else { 30.0 }
     }
 
     /// История прослушиваний: свежие сверху, под названием — когда играло

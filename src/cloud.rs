@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone)]
 pub struct Cfg {
@@ -81,14 +81,20 @@ pub fn sign_out() {
 
 /// Токен из памяти, если ещё жив (без сети): им прощаемся с прошлым аккаунтом при смене
 fn cached_token() -> Option<String> {
-    token().as_ref().filter(|(_, exp)| Instant::now() < *exp).map(|(t, _)| t.clone())
+    token().as_ref().filter(|(_, exp)| SystemTime::now() < *exp).map(|(t, _)| t.clone())
 }
 
 // ── Auth ──
 
-/// id-токен живёт час, держим его только в памяти
-fn token() -> std::sync::MutexGuard<'static, Option<(String, Instant)>> {
-    static T: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+/// Firebase закрыл поток с auth_revoked — токен уже не годится, хоть по нашим часам и жив. Следующий запрос возьмёт новый
+pub fn drop_token() {
+    *token() = None;
+}
+
+/// id-токен живёт час, держим его только в памяти. Срок — по настенным часам: Instant на Linux стоит,
+/// пока ноут спит, и после сна протухший токен считался живым — потоки Connect и комнат падали по кругу
+fn token() -> std::sync::MutexGuard<'static, Option<(String, SystemTime)>> {
+    static T: Mutex<Option<(String, SystemTime)>> = Mutex::new(None);
     T.lock().unwrap()
 }
 
@@ -114,7 +120,7 @@ fn keep_session(email: &str, v: &Value) -> Result<()> {
     };
     let secs = v["expiresIn"].as_str().and_then(|s| s.parse().ok()).unwrap_or(3600u64);
     let old = (account().uid, cached_token());
-    *token() = Some((id.to_string(), Instant::now() + Duration::from_secs(secs.saturating_sub(60))));
+    *token() = Some((id.to_string(), SystemTime::now() + Duration::from_secs(secs.saturating_sub(60))));
     let same = old.0 == uid;
     update(|a| {
         if !same {
@@ -175,7 +181,7 @@ pub fn auth_token(c: &Cfg) -> Result<String> {
 
 fn id_token(c: &Cfg, fresh: bool) -> Result<String> {
     if !fresh {
-        if let Some((t, _)) = token().as_ref().filter(|(_, exp)| Instant::now() < *exp) {
+        if let Some((t, _)) = token().as_ref().filter(|(_, exp)| SystemTime::now() < *exp) {
             return Ok(t.clone());
         }
     }
@@ -194,7 +200,7 @@ fn id_token(c: &Cfg, fresh: bool) -> Result<String> {
     };
     let id = v["id_token"].as_str().ok_or_else(|| anyhow!("bad answer"))?.to_string();
     let secs = v["expires_in"].as_str().and_then(|s| s.parse().ok()).unwrap_or(3600u64);
-    *token() = Some((id.clone(), Instant::now() + Duration::from_secs(secs.saturating_sub(60))));
+    *token() = Some((id.clone(), SystemTime::now() + Duration::from_secs(secs.saturating_sub(60))));
     if let Some(r) = v["refresh_token"].as_str().filter(|r| *r != refresh) {
         update(|a| a.refresh = r.to_string());
     }

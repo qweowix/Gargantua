@@ -272,7 +272,12 @@ fn listen(gen: u64) -> Result<()> {
                     apply(gen, &event, v["path"].as_str().unwrap_or("/"), v["data"].clone());
                 }
                 // токен истёк или доступ отозван — переподключаемся со свежим
-                "cancel" | "auth_revoked" => bail!("поток закрыт: {event}"),
+                "cancel" | "auth_revoked" => {
+                    if event == "auth_revoked" {
+                        crate::cloud::drop_token();
+                    }
+                    bail!("поток закрыт: {event}")
+                }
                 _ => {}
             }
         }

@@ -57,6 +57,7 @@ fun MediaItem.track(): Track? = mediaMetadata.extras?.getString("t")?.let { runC
 
 private const val PREFETCH_AHEAD = 2
 private const val PREFETCH_BEHIND = 2
+private const val RESTART_MS = 10_000L // перемотка ближе к началу — трек слушают заново
 
 @UnstableApi
 class PlayerService : MediaSessionService() {
@@ -216,8 +217,11 @@ class PlayerService : MediaSessionService() {
             // трек сменили руками посреди кроссфейда — хвост прошлого больше не нужен
             if (!ourSkip) endXfade()
             ourSkip = false
-            // тот же трек: только подменили источник (HLS, повтор) — счётчики не трогаем
-            if (item?.mediaId == curKey) return
+            // тот же трек: «повтор трека» — новое прослушивание; иначе только подменили источник (HLS) — счётчики не трогаем
+            if (item?.mediaId == curKey) {
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) restartListen()
+                return
+            }
             curKey = item?.mediaId
             flushListen()
             retries = 0
@@ -225,6 +229,11 @@ class PlayerService : MediaSessionService() {
             counted = false
             maybeAutoplay()
             maybeSmart()
+        }
+
+        // уже засчитанный трек отмотали в начало — это новое прослушивание (а перемотка к припеву — нет)
+        override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK && counted && new.mediaItemIndex == old.mediaItemIndex && new.positionMs < RESTART_MS) restartListen()
         }
 
         // очередь поменялась (добавили, перемешали, докинулось похожее) — соседи могли смениться
@@ -499,6 +508,13 @@ class PlayerService : MediaSessionService() {
                 flushListen()
             }
         }
+    }
+
+    /** Тот же трек начали слушать заново: недосланные секунды — прошлому разу, засчитается снова с 30 с */
+    private fun restartListen() {
+        flushListen()
+        listened = 0.0
+        counted = false
     }
 
     private fun flushListen(count: Boolean = false) {

@@ -314,7 +314,12 @@ fn listen(code: &str, gen: u64) -> Result<()> {
                     let v: Value = serde_json::from_str(d.trim())?;
                     apply(gen, &event, v["path"].as_str().unwrap_or("/"), v["data"].clone());
                 }
-                "cancel" | "auth_revoked" => bail!("поток закрыт: {event}"),
+                "cancel" | "auth_revoked" => {
+                    if event == "auth_revoked" {
+                        crate::cloud::drop_token();
+                    }
+                    bail!("поток закрыт: {event}")
+                }
                 _ => {}
             }
         }
