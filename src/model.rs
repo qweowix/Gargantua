@@ -54,6 +54,18 @@ impl Track {
         format!("{}:{}", self.src.tag(), self.id)
     }
 
+    /// Та же песня для ♥ и «уже есть в плейлисте»: тот же id или, с той же площадки, то же название и первый артист
+    /// при близкой длине. У YouTube Music одна песня живёт под разными videoId (альбом, сингл, клип) — в любимых
+    /// лежал один, на странице артиста другой, и сердечко было пустым, а трек добавлялся второй раз
+    pub fn same_song(&self, o: &Track) -> bool {
+        if self.same(o) {
+            return true;
+        }
+        let dur_ok = self.dur == 0 || o.dur == 0 || self.dur.abs_diff(o.dur) <= 4;
+        let t = norm(&self.title);
+        self.src == o.src && self.src != Src::Lc && dur_ok && !t.is_empty() && t == norm(&o.title) && norm(first_artist(&self.artist)) == norm(first_artist(&o.artist))
+    }
+
     /// Ссылка на трек там, откуда он (SoundCloud — на SoundCloud, даже если играет через YT Music).
     /// У файла на диске ссылки нет
     pub fn share_url(&self) -> Option<String> {
@@ -64,6 +76,17 @@ impl Track {
             _ => None,
         }
     }
+}
+
+/// Первый артист из «A, B», «A & B», «A feat. B»…
+pub fn first_artist(s: &str) -> &str {
+    let cut = [", ", " & ", " feat", " ft.", " x ", " и ", "; "].iter().filter_map(|p| s.find(p)).min();
+    cut.map_or(s, |i| &s[..i]).trim()
+}
+
+/// Для сравнения: только буквы и цифры в нижнем регистре
+fn norm(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -261,3 +284,25 @@ mod tests {
 /// Любимые — обычный плейлист с постоянным именем: так он сам синхронизируется между ПК и телефоном
 /// (на телефоне то же имя). Показывается как «♥ Любимые» на языке интерфейса
 pub const LIKED: &str = "♥";
+
+#[cfg(test)]
+mod same_song_tests {
+    use super::*;
+
+    fn yt(id: &str, title: &str, artist: &str, dur: u64) -> Track {
+        Track { src: Src::Yt, id: id.into(), title: title.into(), artist: artist.into(), dur, ..Default::default() }
+    }
+
+    #[test]
+    fn same_song_other_video_id() {
+        let liked = yt("aaa", "dont wake up =(", "ONDA, ANDAR", 142);
+        assert!(liked.same_song(&yt("bbb", "Dont Wake Up", "ONDA", 141)));
+        // другая длина — другая версия
+        assert!(!liked.same_song(&yt("ccc", "dont wake up", "ONDA", 170)));
+        // другой артист или площадка — не та же
+        assert!(!liked.same_song(&yt("ddd", "dont wake up", "Кто-то", 142)));
+        let mut sc = yt("eee", "dont wake up", "ONDA", 142);
+        sc.src = Src::Sc;
+        assert!(!liked.same_song(&sc));
+    }
+}

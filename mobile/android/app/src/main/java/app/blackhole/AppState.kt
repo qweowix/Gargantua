@@ -391,7 +391,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun addTo(name: String, t: Track) {
         if (name == LIKED) return // в любимые — только сердечком
         val i = playlists.indexOfFirst { it.name == name }.takeIf { it >= 0 } ?: return
-        if (playlists[i].tracks.any { it.key == t.key }) {
+        if (playlists[i].tracks.any { it.sameSong(t) }) {
             toast(tr("Уже есть в «$name»", "Already in “$name”", "Вже є в «$name»", "Už je v „$name“"))
             return
         }
@@ -400,14 +400,14 @@ class AppState(app: Application) : AndroidViewModel(app) {
         edited()
     }
 
-    fun isLiked(t: Track?) = t != null && playlists.firstOrNull { it.name == LIKED }?.tracks?.any { it.key == t.key } == true
+    fun isLiked(t: Track?) = t != null && playlists.firstOrNull { it.name == LIKED }?.tracks?.any { it.sameSong(t) } == true
 
     /** ♥: в любимые (свежие сверху) или обратно. Плейлист любимых создаётся при первом сердечке */
     fun toggleLike(t: Track) {
         val i = playlists.indexOfFirst { it.name == LIKED }
         when {
             i < 0 -> playlists.add(0, Playlist(name = LIKED, tracks = listOf(t)))
-            playlists[i].tracks.any { it.key == t.key } -> playlists[i] = playlists[i].copy(tracks = playlists[i].tracks.filter { it.key != t.key })
+            playlists[i].tracks.any { it.sameSong(t) } -> playlists[i] = playlists[i].copy(tracks = playlists[i].tracks.filter { !it.sameSong(t) })
             else -> playlists[i] = playlists[i].copy(tracks = listOf(t) + playlists[i].tracks)
         }
         edited()
@@ -416,8 +416,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /** ♥ всем трекам плейлиста: новые — сверху любимых в том же порядке, уже лайкнутые остаются на месте */
     fun likeAll(tracks: List<Track>) {
         ensureLiked()
-        val have = playlists[0].tracks.map { it.key }.toSet()
-        val new = tracks.filter { it.key !in have }.distinctBy { it.key }
+        val have = playlists[0].tracks
+        val new = tracks.filter { t -> have.none { it.sameSong(t) } }.distinctBy { it.key }
         if (new.isEmpty()) return toast(tr("Тут всё уже в любимых", "Everything here is already liked", "Тут усе вже в улюблених", "Všetko tu už je v obľúbených"))
         playlists[0] = playlists[0].copy(tracks = new + playlists[0].tracks)
         edited()

@@ -20,7 +20,25 @@ data class Track(
     val artist_id: String = "",
 ) {
     val key get() = "$src:$id"
+
+    /** Та же песня для ♥ и «уже есть в плейлисте» — как Track::same_song на ПК: тот же id или, с той же площадки,
+     *  то же название и первый артист при близкой длине (у YouTube Music одна песня под разными videoId) */
+    fun sameSong(o: Track): Boolean {
+        if (key == o.key) return true
+        if (src != o.src || src == "lc") return false
+        if (dur > 0 && o.dur > 0 && kotlin.math.abs(dur - o.dur) > 4) return false
+        val t = norm(title)
+        return t.isNotEmpty() && t == norm(o.title) && norm(firstArtist(artist)) == norm(firstArtist(o.artist))
+    }
 }
+
+/** Первый артист из «A, B», «A & B», «A feat. B»… */
+fun firstArtist(s: String): String {
+    val i = listOf(", ", " & ", " feat", " ft.", " x ", " и ", "; ").mapNotNull { p -> s.indexOf(p).takeIf { it >= 0 } }.minOrNull()
+    return (if (i == null) s else s.substring(0, i)).trim()
+}
+
+private fun norm(s: String) = buildString { for (c in s) if (c.isLetterOrDigit()) append(c.lowercaseChar()) }
 
 @Serializable
 data class Source(val url: String = "", val keys: List<String> = emptyList())

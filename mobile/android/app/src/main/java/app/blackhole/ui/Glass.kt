@@ -111,12 +111,11 @@ fun Modifier.liquid(
     onClick: (() -> Unit)? = null,
 ): Modifier {
     val src = remember { MutableInteractionSource() }
-    val pressed by src.collectIsPressedAsState()
-    val k by animateFloatAsState(if (pressed) 0.94f else 1f, spring(dampingRatio = 0.55f, stiffness = 700f), label = "press")
+    val press = rememberPress(src, 0.9f)
     val click = if (onClick != null) Modifier.clickable(src, indication = null, enabled = enabled, onClick = onClick) else Modifier
     if (backdrop == null || LocalLite.current || !canBlur) {
         return this
-            .graphicsLayer { scaleX = k; scaleY = k }
+            .graphicsLayer { scaleX = press.value; scaleY = press.value }
             .shadow(14.dp, shape)
             .clip(shape)
             .background(Glass)
@@ -143,7 +142,7 @@ fun Modifier.liquid(
             highlight = { Highlight.Default },
             shadow = { Shadow(radius = 18.dp, color = Color.Black.copy(alpha = 0.28f)) },
             layerBlock = if (onClick != null) {
-                { scaleX = k; scaleY = k }
+                { scaleX = press.value; scaleY = press.value }
             } else null,
             onDrawSurface = surface,
         )

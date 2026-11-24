@@ -115,7 +115,6 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -204,7 +203,7 @@ fun MiniPlayer(vm: AppState) {
         }
         }
         PlayButton(vm, 44)
-        IconButton(onClick = { vm.next() }) { Icon(Icons.Rounded.FastForward, null, tint = Pal.text, modifier = Modifier.size(30.dp)) }
+        IconButton(onClick = { vm.next() }, kick = Kick.Right) { Icon(Icons.Rounded.FastForward, null, tint = Pal.text, modifier = Modifier.size(30.dp)) }
     }
 }
 
@@ -212,14 +211,16 @@ fun MiniPlayer(vm: AppState) {
 @UnstableApi
 @Composable
 fun PlayButton(vm: AppState, size: Int) {
+    val src = remember { MutableInteractionSource() }
     Box(
-        Modifier.size(size.dp).clip(CircleShape).clickable { vm.toggle() },
+        Modifier.size(size.dp).bouncy(src).clip(CircleShape).clickable(src, indication = null) { vm.toggle() },
         contentAlignment = Alignment.Center,
     ) {
         if (vm.buffering && !vm.playing) {
             CircularProgressIndicator(Modifier.size((size / 2).dp), color = Color.White, strokeWidth = 2.dp)
         } else {
-            Icon(if (vm.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, tint = Color.White, modifier = Modifier.size((size * 0.8).dp))
+            // ⏸ проворачивается в ▶ и обратно
+            PlayPauseIcon(vm.playing, Color.White, Modifier.size((size * 0.7).dp))
         }
     }
 }
@@ -437,9 +438,9 @@ fun NowPlaying(vm: AppState) {
                 Column(Modifier.padding(horizontal = 22.dp)) {
                     Seek(vm, clock)
                     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { vm.prev() }, Modifier.size(64.dp)) { Icon(Icons.Rounded.FastRewind, null, tint = Color.White, modifier = Modifier.size(48.dp)) }
+                        IconButton(onClick = { vm.prev() }, Modifier.size(64.dp), kick = Kick.Left) { Icon(Icons.Rounded.FastRewind, null, tint = Color.White, modifier = Modifier.size(48.dp)) }
                         PlayButton(vm, 72)
-                        IconButton(onClick = { vm.next() }, Modifier.size(64.dp)) { Icon(Icons.Rounded.FastForward, null, tint = Color.White, modifier = Modifier.size(48.dp)) }
+                        IconButton(onClick = { vm.next() }, Modifier.size(64.dp), kick = Kick.Right) { Icon(Icons.Rounded.FastForward, null, tint = Color.White, modifier = Modifier.size(48.dp)) }
                     }
                     Volume(vm)
                     if (vm.remote != null) {
@@ -460,7 +461,7 @@ fun NowPlaying(vm: AppState) {
                     ) {
                         ModeButton(Icons.Rounded.FormatQuote, mode == 1) { mode = if (mode == 1) 0 else 1 }
                         if (vm.connOn) ModeButton(Icons.Rounded.Devices, vm.remote != null) { devices = true }
-                        ModeButton(if (vm.repeat == Player.REPEAT_MODE_ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat, vm.repeat != Player.REPEAT_MODE_OFF) { vm.cycleRepeat() }
+                        ModeButton(if (vm.repeat == Player.REPEAT_MODE_ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat, vm.repeat != Player.REPEAT_MODE_OFF, Kick.Spin) { vm.cycleRepeat() }
                         Box {
                             ModeButton(Icons.AutoMirrored.Rounded.FormatListBulleted, mode == 2) { mode = if (mode == 2) 0 else 2 }
                             if (vm.shuffle) {
@@ -493,11 +494,14 @@ private fun TitleBlock(vm: AppState, t: Track, modifier: Modifier, size: android
 
 /** Кнопка нижнего ряда: включённая — в светлом круге */
 @Composable
-private fun ModeButton(icon: androidx.compose.ui.graphics.vector.ImageVector, on: Boolean, onClick: () -> Unit) {
+private fun ModeButton(icon: androidx.compose.ui.graphics.vector.ImageVector, on: Boolean, kick: Kick = Kick.Dip, onClick: () -> Unit) {
+    val k = rememberKick()
+    val scope = rememberCoroutineScope()
+    val bg by animateColorAsState(if (on) Color(0x38FFFFFF) else Color.Transparent, tween(220), label = "mode")
     Box(
-        Modifier.size(46.dp).pressable(onClick = onClick).clip(CircleShape).background(if (on) Color(0x38FFFFFF) else Color.Transparent),
+        Modifier.size(46.dp).pressable { scope.launch { k.fire() }; onClick() }.clip(CircleShape).background(bg),
         contentAlignment = Alignment.Center,
-    ) { Icon(icon, null, tint = if (on) Color.White else Color.White.copy(alpha = 0.6f), modifier = Modifier.size(26.dp)) }
+    ) { Icon(icon, null, tint = if (on) Color.White else Color.White.copy(alpha = 0.6f), modifier = Modifier.size(26.dp).kick(k, kick)) }
 }
 
 /** ♥ — в любимые, с подскоком */
@@ -506,7 +510,7 @@ private fun ModeButton(icon: androidx.compose.ui.graphics.vector.ImageVector, on
 private fun LikeButton(vm: AppState, t: Track) {
     val liked = vm.isLiked(t)
     val beat by animateFloatAsState(if (liked) 1f else 0f, spring(dampingRatio = 0.4f, stiffness = 500f), label = "heart")
-    IconButton(onClick = { vm.toggleLike(t) }) {
+    IconButton(onClick = { vm.toggleLike(t) }, kick = Kick.Beat) {
         Icon(
             if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
             if (liked) tr("Убрать из любимых", "Remove from Liked", "Прибрати з улюблених", "Odobrať z obľúbených") else tr("В любимые", "Add to Liked", "В улюблені", "Do obľúbených"),
@@ -683,9 +687,9 @@ private fun QueueView(vm: AppState) {
     // как у Apple: «Далее» и переключатели перемешки и повтора над списком
     Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 16.dp, top = 8.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(tr("Далее", "Playing Next", "Далі", "Ďalej"), color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-        QueueToggle(if (vm.smartShown) SmartShuffle else Icons.Rounded.Shuffle, vm.shuffle) { vm.toggleShuffle() }
+        QueueToggle(if (vm.smartShown) SmartShuffle else Icons.Rounded.Shuffle, vm.shuffle, Kick.Flip) { vm.toggleShuffle() }
         Spacer(Modifier.width(10.dp))
-        QueueToggle(if (vm.repeat == Player.REPEAT_MODE_ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat, vm.repeat != Player.REPEAT_MODE_OFF) { vm.cycleRepeat() }
+        QueueToggle(if (vm.repeat == Player.REPEAT_MODE_ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat, vm.repeat != Player.REPEAT_MODE_OFF, Kick.Spin) { vm.cycleRepeat() }
     }
     LazyColumn(state = state, contentPadding = PaddingValues(vertical = 8.dp)) {
         itemsIndexed(items, key = { i, _ -> keys[i] }) { i, item ->
@@ -779,9 +783,11 @@ private fun QueueView(vm: AppState) {
 }
 
 @Composable
-private fun QueueToggle(icon: androidx.compose.ui.graphics.vector.ImageVector, on: Boolean, onClick: () -> Unit) {
+private fun QueueToggle(icon: androidx.compose.ui.graphics.vector.ImageVector, on: Boolean, kick: Kick, onClick: () -> Unit) {
+    val k = rememberKick()
+    val scope = rememberCoroutineScope()
     Box(
-        Modifier.size(width = 54.dp, height = 36.dp).liquid(RoundedCornerShape(18.dp), tint = if (on) Color(0xE6FFFFFF) else GlassTint, refraction = 8.dp, onClick = onClick),
+        Modifier.size(width = 54.dp, height = 36.dp).liquid(RoundedCornerShape(18.dp), tint = if (on) Color(0xE6FFFFFF) else GlassTint, refraction = 8.dp, onClick = { scope.launch { k.fire() }; onClick() }),
         contentAlignment = Alignment.Center,
-    ) { Icon(icon, null, tint = if (on) Color.Black else Color.White, modifier = Modifier.size(20.dp)) }
+    ) { Icon(icon, null, tint = if (on) Color.Black else Color.White, modifier = Modifier.size(20.dp).kick(k, kick)) }
 }

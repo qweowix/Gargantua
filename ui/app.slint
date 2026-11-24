@@ -237,6 +237,33 @@ component LikedArt inherits Rectangle {
     }
 }
 
+// ⏸ ↔ ▶: две палочки, проворачиваясь на пол-оборота, сливаются в треугольник (и обратно).
+// Треугольник собран из двух кусков: «тело» — из правой палочки, «нос» — из левой; до поворота он смотрит влево
+component PlayMorph inherits Path {
+    in property <bool> play;
+    // поворот на пол-оборота ставит тот, кто использует: на корне компонента Slint его не применяет
+    out property <float> k: root.play ? 1 : 0;
+    animate k { duration: 420ms; easing: cubic-bezier(0.65, 0, 0.35, 1); }
+    pure function m(a: float, b: float) -> float {
+        a + (b - a) * root.k
+    }
+    width: 18px;
+    height: 18px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: Theme.text;
+    MoveTo { x: root.m(6, 5); y: root.m(4, 12); }
+    LineTo { x: root.m(10, 10.9); y: root.m(4, 8.25); }
+    LineTo { x: root.m(10, 10.9); y: root.m(20, 15.75); }
+    LineTo { x: root.m(6, 5); y: root.m(20, 12); }
+    Close { }
+    MoveTo { x: root.m(14, 10.5); y: root.m(4, 8.5); }
+    LineTo { x: root.m(18, 16); y: root.m(4, 5); }
+    LineTo { x: root.m(18, 16); y: root.m(20, 19); }
+    LineTo { x: root.m(14, 10.5); y: root.m(20, 15.5); }
+    Close { }
+}
+
 component IconBtn inherits Rectangle {
     in property <string> icon;
     in property <string> tip;
@@ -260,19 +287,48 @@ component IconBtn inherits Rectangle {
         height: root.size * 2.2;
         background: @radial-gradient(circle, Theme.soft1.transparentize(1 - 0.7 * root.glow) 0%, Theme.c2.transparentize(1) 68%);
     }
+    // отклик на нажатие: каждое нажатие — один «пинок» (kick), анимация доезжает от прошлого значения.
+    // Эффект по иконке: ⏭/⏮ — толчок в сторону, повтор — оборот, перемешка — переворот, ♥ — удар сердца,
+    // ⏸/▶ — морф, остальные — пружинный «нырок». Пока кнопка зажата — она чуть вдавлена
+    property <int> fx: root.icon == Icons.next ? 1 : root.icon == Icons.prev ? 2 : (root.icon == Icons.repeat || root.icon == Icons.repeat-one || root.icon == Icons.refresh) ? 3 : (root.icon == Icons.shuffle || root.icon == Icons.shuffle-smart) ? 4 : (root.icon == Icons.heart || root.icon == Icons.heart-o) ? 5 : 0;
+    property <bool> morph: root.icon == Icons.play || root.icon == Icons.pause;
+    property <int> kick;
+    property <float> kicked: root.kick;
+    animate kicked { duration: 460ms; easing: ease-out; }
+    property <float> phase: root.kicked - Math.floor(root.kicked);
+    property <float> bump: Math.sin(root.phase * 180deg);
+    property <float> press: ta.pressed ? 0.86 : 1;
+    animate press { duration: 180ms; easing: ease-out-back; }
+    property <color> ink: root.danger && ta.has-hover ? #ff5a6e : root.active ? Theme.soft2 : (root.primary || ta.has-hover) ? #ffffff : #bdb6d3;
     Icon {
+        visible: !root.morph;
         d: root.icon;
         width: root.size * (root.primary ? 0.44 : 0.5);
         height: self.width;
+        x: (parent.width - self.width) / 2 + (root.fx == 1 ? 1 : root.fx == 2 ? -1 : 0) * root.bump * root.size * 0.16;
+        y: (parent.height - self.height) / 2;
+        fill: root.ink;
+        transform-rotation: root.fx == 3 ? root.phase * 360deg : 0deg;
+        transform-scale-x: root.press * (root.fx == 4 ? Math.cos(root.phase * 360deg) : root.fx == 5 ? 1 + 0.32 * root.bump : 1 - 0.16 * root.bump);
+        transform-scale-y: root.press * (root.fx == 4 ? 1 : root.fx == 5 ? 1 + 0.32 * root.bump : 1 - 0.16 * root.bump);
+    }
+    if root.morph: PlayMorph {
+        play: root.icon == Icons.play;
+        width: root.size * (root.primary ? 0.48 : 0.54);
+        height: self.width;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        fill: root.danger && ta.has-hover ? #ff5a6e : root.active ? Theme.soft2 : (root.primary || ta.has-hover) ? #ffffff : #bdb6d3;
+        fill: root.ink;
+        transform-rotation: self.k * 180deg;
+        transform-scale-x: root.press * (1 - 0.12 * root.bump);
+        transform-scale-y: root.press * (1 - 0.12 * root.bump);
     }
 
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => {
             Tip.text = "";
+            root.kick += 1;
             root.clicked();
         }
         changed has-hover => {

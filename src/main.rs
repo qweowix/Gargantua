@@ -153,8 +153,7 @@ enum Nav {
 
 /// Первый артист из "A, B & C feat. D" — по нему ищем страницу
 fn first_artist(s: &str) -> &str {
-    let cut = [", ", " & ", " feat", " ft.", " x ", " и ", "; "].iter().filter_map(|p| s.find(p)).min();
-    cut.map_or(s, |i| &s[..i]).trim()
+    model::first_artist(s)
 }
 
 struct App {
@@ -715,7 +714,7 @@ impl App {
     }
 
     fn is_liked(&self, t: &Track) -> bool {
-        self.store.playlists.first().is_some_and(|p| p.name == model::LIKED && p.tracks.iter().any(|x| x.same(t)))
+        self.store.playlists.first().is_some_and(|p| p.name == model::LIKED && p.tracks.iter().any(|x| x.same_song(t)))
     }
 
     fn want_cover(&mut self, url: &str) {
@@ -1279,7 +1278,7 @@ impl App {
 
     /// ♥ в панели плеера — в любимых ли играющий трек
     fn update_liked(&self) {
-        let on = self.current.as_ref().is_some_and(|c| self.store.playlists.iter().any(|p| p.name == model::LIKED && p.tracks.iter().any(|t| t.same(c))));
+        let on = self.current.as_ref().is_some_and(|c| self.store.playlists.iter().any(|p| p.name == model::LIKED && p.tracks.iter().any(|t| t.same_song(c))));
         self.ui.set_cur_liked(on);
     }
 
@@ -1315,7 +1314,7 @@ impl App {
         self.ensure_liked();
         let i = 0;
         let p = &mut self.store.playlists[i];
-        let msg = if let Some(j) = p.tracks.iter().position(|x| x.same(&t)) {
+        let msg = if let Some(j) = p.tracks.iter().position(|x| x.same_song(&t)) {
             p.tracks.remove(j);
             tr!("Убрал из любимых", "Removed from Liked", "Прибрав з улюблених", "Odobrané z obľúbených")
         } else {
@@ -1894,7 +1893,7 @@ impl App {
         self.ui.set_modal(0);
         let Some(t) = self.add_target.take() else { return };
         let Some(p) = self.store.playlists.get_mut(pl).filter(|p| p.name != model::LIKED) else { return }; // в любимые — только сердечком
-        let msg = if p.tracks.iter().any(|x| x.same(&t)) {
+        let msg = if p.tracks.iter().any(|x| x.same_song(&t)) {
             tr!("Уже есть в «{}»", "Already in “{}”", "Вже є в «{}»", "Už je v „{}“", p.name)
         } else {
             p.tracks.push(t);
