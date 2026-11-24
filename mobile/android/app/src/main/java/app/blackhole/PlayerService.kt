@@ -83,7 +83,7 @@ class PlayerService : MediaSessionService() {
     private fun newPlayer(focus: Boolean): ExoPlayer {
         val renderers = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
-                DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(EqProcessor())).build()
+                DefaultAudioSink.Builder(context).setAudioProcessors(arrayOf(EqProcessor())).build().let { if (focus) RhythmSink(it) else it }
         }
         return ExoPlayer.Builder(this, renderers)
             .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this, App.cacheSource())))

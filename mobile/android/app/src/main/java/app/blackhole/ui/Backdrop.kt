@@ -165,6 +165,57 @@ fun palette(img: Bitmap): Accent {
     return Accent({ "" }, hsv(h1, 0.65f, 0.97f), hsv(h2, 0.75f, 1f), hsv(h1, 0.68f, 0.28f))
 }
 
+/** Четыре цвета пятен фона плеера: самые весомые оттенки обложки, далёкие друг от друга. Не хватило — соседние
+ *  к главному; чёрно-белая обложка — холодные серые */
+fun glowColors(img: Bitmap): List<Color> {
+    val bm = Bitmap.createScaledBitmap(img, 40, 40, true)
+    val a = IntArray(40 * 40)
+    bm.getPixels(a, 0, 40, 0, 0, 40, 40)
+    val bins = 24
+    val w = FloatArray(bins)
+    val sat = FloatArray(bins)
+    for (c in a) {
+        val r = (c shr 16 and 0xFF) / 255f
+        val g = (c shr 8 and 0xFF) / 255f
+        val b = (c and 0xFF) / 255f
+        val mx = maxOf(r, g, b)
+        val mn = minOf(r, g, b)
+        val s = if (mx > 0) (mx - mn) / mx else 0f
+        if (s < 0.15f || mx < 0.12f) continue
+        val d = mx - mn
+        val h = 60f * when (mx) {
+            r -> (((g - b) / d) % 6f + 6f) % 6f
+            g -> (b - r) / d + 2f
+            else -> (r - g) / d + 4f
+        }
+        val k = (h / 360f * bins).toInt().coerceIn(0, bins - 1)
+        w[k] += s * mx
+        sat[k] += s * s * mx
+    }
+    if (w.sum() / a.size < 0.03f) return listOf(Color(0xFF9AA6BD), Color(0xFF6F7C96), Color(0xFFB8C2D6), Color(0xFF59647A))
+    val picked = ArrayList<Int>()
+    for (i in w.indices.sortedByDescending { w[it] }) {
+        if (w[i] < w.max() * 0.06f || picked.size == 4) break
+        if (picked.all { minOf((it - i + bins) % bins, (i - it + bins) % bins) >= 3 }) picked += i
+    }
+    val hues = picked.map { (it + 0.5f) * 360f / bins }.toMutableList()
+    val main = hues[0]
+    var shift = 1
+    while (hues.size < 4) hues += main + 22f * (if (shift % 2 == 0) -1 else 1) * ((shift++ + 1) / 2)
+    return hues.mapIndexed { i, h ->
+        val k = picked.getOrNull(i)
+        val s = if (k != null && w[k] > 0) (sat[k] / w[k]).coerceIn(0.45f, 0.8f) else 0.6f
+        hsv(h, s, 0.95f)
+    }
+}
+
+/** Цвета пятен фона плеера по ссылке на обложку */
+suspend fun coverGlow(ctx: Context, url: String): List<Color>? = withContext(Dispatchers.Default) {
+    val req = ImageRequest.Builder(ctx).data(url).size(96).allowHardware(false).build()
+    val img = (SingletonImageLoader.get(ctx).execute(req) as? SuccessResult)?.image?.toBitmap() ?: return@withContext null
+    glowColors(img)
+}
+
 /** Палитра обложки по ссылке (картинка уже обычно в кэше Coil) */
 suspend fun coverPalette(ctx: Context, url: String): Accent? = withContext(Dispatchers.Default) {
     val req = ImageRequest.Builder(ctx).data(url).size(96).allowHardware(false).build()

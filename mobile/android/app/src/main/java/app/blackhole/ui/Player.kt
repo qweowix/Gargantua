@@ -1,5 +1,13 @@
 package app.blackhole.ui
 
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.material.icons.rounded.Tune
@@ -216,16 +224,11 @@ fun PlayButton(vm: AppState, size: Int) {
     }
 }
 
-/** Экран «сейчас играет» в духе Apple Music. Три режима: плеер (большая обложка), текст, очередь —
- *  переключаются кнопками снизу, повторное нажатие возвращает к плееру. Сверху ручка: тянешь вниз — закрывается */
+/** Экран «сейчас играет» по мотивам плеера exteraGram 13. Сверху — откуда играет и какой трек по счёту, большая
+ *  обложка на живом фоне (пятна цветов обложки под ритм, из-под неё вылетают искры), ниже название, волна-перемотка
+ *  и управление. Текст и очередь: обложка пружиной ужимается в строку названия, а название отъезжает вправо,
+ *  освобождая ей место; повторное нажатие (или тап по маленькой обложке) — обратно. Шапка и сцена смахиваются вниз */
 @UnstableApi
-// затухание обложки в фон по плавной S-кривой: у линейного на концах излом, и на светлых обложках виден шов
-private val coverFade = Array(17) { i ->
-    val x = i / 16f
-    val k = x * x * x * (x * (x * 6 - 15) + 10) // smootherstep
-    (0.4f + 0.6f * x) to Color.Black.copy(alpha = 1 - k)
-}
-
 @Composable
 fun NowPlaying(vm: AppState) {
     val t = vm.current ?: return
@@ -265,6 +268,33 @@ fun NowPlaying(vm: AppState) {
             scope.launch { drag.snapTo((drag.value + dy).coerceAtLeast(0f)) }
         }
     }
+    // 0 — обложка большая, 1 — маленькая в строке названия
+    val fold = remember { Animatable(0f) }
+    LaunchedEffect(mode) { fold.animateTo(if (mode == 0) 0f else 1f, spring(dampingRatio = 0.86f, stiffness = 320f)) }
+    val slot = 52.dp
+    val slotPx = with(density) { slot.toPx() }
+    val shiftPx = with(density) { (slot + 14.dp).toPx() }
+    val bigR = with(density) { 26.dp.toPx() }
+    val smallR = with(density) { 10.dp.toPx() }
+    // где обложка большая (по центру сцены) и где маленькая (слева от названия) — в координатах экрана плеера
+    val lc = remember { arrayOfNulls<LayoutCoordinates>(3) } // экран, сцена, строка названия
+    var big by remember { mutableStateOf(Rect.Zero) }
+    var small by remember { mutableStateOf(Rect.Zero) }
+    val pad = with(density) { 22.dp.toPx() }
+    fun relayout() {
+        val root = lc[0]?.takeIf { it.isAttached } ?: return
+        lc[1]?.takeIf { it.isAttached }?.let {
+            val s = root.localBoundingBoxOf(it)
+            val side = minOf(s.width - 2 * pad, s.height - pad).coerceAtLeast(0f)
+            big = Rect(Offset(s.left + (s.width - side) / 2, s.top + (s.height - side) / 2), Size(side, side))
+        }
+        lc[2]?.takeIf { it.isAttached }?.let {
+            val r = root.localBoundingBoxOf(it)
+            small = Rect(Offset(r.left, r.center.y - slotPx / 2), Size(slotPx, slotPx))
+        }
+    }
+    fun coverRect(): Rect = if (big.isEmpty) Rect.Zero else androidx.compose.ui.geometry.lerp(big, small, fold.value.coerceIn(0f, 1f))
+    fun coverRadius(): Float = bigR + (smallR - bigR) * fold.value.coerceIn(0f, 1f)
     // экран плеера лежит поверх приложения: без этого нажатия проваливались в список треков под ним
     Box(
         Modifier
@@ -277,6 +307,7 @@ fun NowPlaying(vm: AppState) {
             }
             .clip(RoundedCornerShape(if (drag.value > 1) 28.dp else 0.dp))
             .background(Pal.bg)
+            .onGloballyPositioned { lc[0] = it; relayout() }
             .clickable(remember { MutableInteractionSource() }, indication = null) {}
             // касания видим раньше детей и не забираем их — текст листается и тапается как обычно
             .pointerInput(Unit) {
@@ -289,63 +320,80 @@ fun NowPlaying(vm: AppState) {
             },
     ) {
         val lite = LocalLite.current
-        val still = remember { LyrClock() }
         val np = rememberGlassLayer()
-        // меню «•••» и диалоги поверх плеера преломляют его фон и обложку
+        // меню «⋮» и диалоги поверх плеера преломляют его фон и обложку
         DisposableEffect(np, lite) {
             Overlays.player = if (lite) null else np
             onDispose { Overlays.player = null }
         }
         // фон и обложка — в свой слой: стеклянные кнопки поверх них преломляют именно их
         Box(Modifier.fillMaxSize().glassSource(np)) {
-        // в лайт-режиме фон не плавает
-        LyrBackdrop(t.cover, if (lite) still else clock)
-        // в режиме плеера обложка на всю ширину сверху и плавно уходит в фон
-        AnimatedVisibility(mode == 0, enter = fadeIn(tween(350)), exit = fadeOut(tween(250))) {
-            CoverImage(
-                t.cover, big = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(0.92f)
-                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        drawContent()
-                        drawRect(Brush.verticalGradient(*coverFade), blendMode = BlendMode.DstIn)
-                    }
-                    // жесты по обложке: двойной тап — в любимые, свайп влево/вправо — следующий/прошлый трек
-                    .pointerInput(t.key) { detectTapGestures(onDoubleTap = { vm.toggleLike(t) }) }
-                    .pointerInput(Unit) {
-                        var dx = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = { dx = 0f },
-                            onDragEnd = { if (dx < -80.dp.toPx()) vm.next() else if (dx > 80.dp.toPx()) vm.prev() },
-                        ) { ch, d ->
-                            ch.consume()
-                            dx += d
+            PlayerSky(t.cover, vm.playing, ::coverRect, ::coverRadius, { fold.value }, lite)
+            // обложка одна на все режимы: не перерисовывается заново в другом месте, а едет и ужимается
+            if (!big.isEmpty) {
+                Box(
+                    Modifier
+                        .size(with(density) { big.width.toDp() })
+                        .graphicsLayer {
+                            val k = fold.value.coerceIn(0f, 1f)
+                            val r = coverRect()
+                            val sc = r.width / big.width
+                            transformOrigin = TransformOrigin(0f, 0f)
+                            translationX = r.left
+                            translationY = r.top
+                            scaleX = sc
+                            scaleY = sc
+                            shape = RoundedCornerShape(coverRadius() / sc.coerceAtLeast(0.01f))
+                            clip = true
+                            shadowElevation = with(density) { (18.dp + (6.dp - 18.dp) * k).toPx() }
                         }
-                    }
-                    .then(swipe),
-            )
-        }
+                        .background(Pal.card),
+                ) {
+                    Crossfade(t.cover, animationSpec = tween(350), label = "cover") { CoverImage(it, Modifier.fillMaxSize(), big = true) }
+                }
+            }
         }
         CompositionLocalProvider(LocalBackdrop provides if (lite) null else np) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-            // ручка: за неё (и за шапку) экран смахивается вниз
-            Box(Modifier.fillMaxWidth().height(28.dp).then(swipe), contentAlignment = Alignment.Center) {
-                Box(Modifier.size(40.dp, 5.dp).clip(CircleShape).background(Color(0x66FFFFFF)))
-            }
-            if (mode != 0) {
-                Row(Modifier.fillMaxWidth().then(swipe).padding(start = 24.dp, end = 12.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Cover(t.cover, 58.dp, 8.dp)
-                    Spacer(Modifier.width(14.dp))
-                    TitleBlock(vm, t, Modifier.weight(1f), 17.sp)
-                    TrackActions(vm, t)
+            // шапка: откуда играет и какой трек по счёту; за неё экран смахивается вниз
+            Row(Modifier.fillMaxWidth().height(60.dp).then(swipe).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { vm.nowOpen = false }) {
+                    Icon(Icons.Rounded.KeyboardArrowDown, tr("Свернуть", "Collapse", "Згорнути", "Zbaliť"), tint = Color.White, modifier = Modifier.size(32.dp))
                 }
+                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        vm.queueFrom.ifEmpty { tr("Очередь", "Queue", "Черга", "Poradie") },
+                        color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    if (vm.queue.size > 1) {
+                        val i = vm.queueIndex + 1
+                        val n = vm.queue.size
+                        Text(tr("Трек $i из $n", "Track $i of $n", "Трек $i з $n", "Skladba $i z $n"), color = Color.White.copy(alpha = 0.55f), fontSize = 14.sp, maxLines = 1)
+                    }
+                }
+                TrackMenu(vm, t)
             }
-            Box(Modifier.weight(1f)) {
+            // сцена: под большой обложкой (жесты обложки) или текст / очередь
+            Box(Modifier.weight(1f).fillMaxWidth().onGloballyPositioned { lc[1] = it; relayout() }) {
                 Crossfade(mode, animationSpec = tween(250), label = "mode") { m ->
                     when (m) {
-                        0 -> Box(Modifier.fillMaxSize().then(swipe))
+                        // двойной тап — в любимые, свайп влево/вправо — следующий/прошлый трек, вниз — закрыть
+                        0 -> Box(
+                            Modifier
+                                .fillMaxSize()
+                                .pointerInput(t.key) { detectTapGestures(onDoubleTap = { vm.toggleLike(t) }) }
+                                .pointerInput(Unit) {
+                                    var dx = 0f
+                                    detectHorizontalDragGestures(
+                                        onDragStart = { dx = 0f },
+                                        onDragEnd = { if (dx < -80.dp.toPx()) vm.next() else if (dx > 80.dp.toPx()) vm.prev() },
+                                    ) { ch, d ->
+                                        ch.consume()
+                                        dx += d
+                                    }
+                                }
+                                .then(swipe),
+                        )
                         1 -> Box(Modifier.fillMaxSize()) {
                             LyricsView(vm, clock)
                             // перевод — круглой кнопкой справа внизу, как кнопка караоке у Apple; прячется вместе с панелью
@@ -365,17 +413,30 @@ fun NowPlaying(vm: AppState) {
                     }
                 }
             }
+            // название: в тексте и очереди слева от него встаёт маленькая обложка, а оно отъезжает вправо
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 22.dp).heightIn(min = 60.dp).onGloballyPositioned { lc[2] = it; relayout() },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    TitleBlock(
+                        vm, t,
+                        Modifier.fillMaxWidth().layout { m, c ->
+                            val off = (fold.value.coerceIn(0f, 1f) * shiftPx).roundToInt()
+                            val p = m.measure(c.copy(minWidth = 0, maxWidth = (c.maxWidth - off).coerceAtLeast(0)))
+                            layout(c.maxWidth, p.height) { p.place(off, 0) }
+                        },
+                        21.sp,
+                    )
+                    // маленькая обложка — тап возвращает большую
+                    if (mode != 0) Box(Modifier.size(slot).clickable(remember { MutableInteractionSource() }, indication = null) { mode = 0 })
+                }
+                LikeButton(vm, t)
+            }
             AnimatedVisibility(panel, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                Column(Modifier.padding(horizontal = 26.dp)) {
-                    if (mode == 0) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            TitleBlock(vm, t, Modifier.weight(1f), 22.sp)
-                            TrackActions(vm, t)
-                        }
-                        Spacer(Modifier.height(10.dp))
-                    }
-                    Seek(vm)
-                    Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.padding(horizontal = 22.dp)) {
+                    Seek(vm, clock)
+                    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = { vm.prev() }, Modifier.size(64.dp)) { Icon(Icons.Rounded.FastRewind, null, tint = Color.White, modifier = Modifier.size(48.dp)) }
                         PlayButton(vm, 72)
                         IconButton(onClick = { vm.next() }, Modifier.size(64.dp)) { Icon(Icons.Rounded.FastForward, null, tint = Color.White, modifier = Modifier.size(48.dp)) }
@@ -424,7 +485,7 @@ private fun TitleBlock(vm: AppState, t: Track, modifier: Modifier, size: android
     Column(modifier) {
         Text(t.title, color = Color.White, fontSize = size, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(
-            t.artist, color = Color.White.copy(alpha = 0.6f), fontSize = size * 0.9f, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            t.artist, color = Color.White.copy(alpha = 0.6f), fontSize = size * 0.8f, maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.clickable { vm.nowOpen = false; vm.openArtistOf(t) },
         )
     }
@@ -439,17 +500,10 @@ private fun ModeButton(icon: androidx.compose.ui.graphics.vector.ImageVector, on
     ) { Icon(icon, null, tint = if (on) Color.White else Color.White.copy(alpha = 0.6f), modifier = Modifier.size(26.dp)) }
 }
 
-/** Действия с играющим треком: ☆ — в плейлист, «•••» — следующим, радио, артист */
+/** ♥ — в любимые, с подскоком */
 @UnstableApi
 @Composable
-private fun TrackActions(vm: AppState, t: Track) {
-    var adding by remember { mutableStateOf(false) }
-    var menu by remember { mutableStateOf(false) }
-    var sleep by remember { mutableStateOf(false) }
-    if (sleep) SleepDialog(vm) { sleep = false }
-    var notes by remember { mutableStateOf(false) }
-    if (notes) NotesDialog(vm, t) { notes = false }
-    // ♥ — в любимые; в плейлист — через «•••»
+private fun LikeButton(vm: AppState, t: Track) {
     val liked = vm.isLiked(t)
     val beat by animateFloatAsState(if (liked) 1f else 0f, spring(dampingRatio = 0.4f, stiffness = 500f), label = "heart")
     IconButton(onClick = { vm.toggleLike(t) }) {
@@ -457,11 +511,23 @@ private fun TrackActions(vm: AppState, t: Track) {
             if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
             if (liked) tr("Убрать из любимых", "Remove from Liked", "Прибрати з улюблених", "Odobrať z obľúbených") else tr("В любимые", "Add to Liked", "В улюблені", "Do obľúbených"),
             tint = if (liked) LocalAccent.current.c1 else Color.White,
-            modifier = Modifier.size(28.dp).graphicsLayer { val k = 1f + 0.18f * beat * (1f - beat) * 4f; scaleX = k; scaleY = k },
+            modifier = Modifier.size(30.dp).graphicsLayer { val k = 1f + 0.18f * beat * (1f - beat) * 4f; scaleX = k; scaleY = k },
         )
     }
+}
+
+/** «⋮» в шапке: в плейлист, следующим, ссылка, радио, эквалайзер, заметки, таймер сна, артист */
+@UnstableApi
+@Composable
+private fun TrackMenu(vm: AppState, t: Track) {
+    var adding by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
+    var sleep by remember { mutableStateOf(false) }
+    if (sleep) SleepDialog(vm) { sleep = false }
+    var notes by remember { mutableStateOf(false) }
+    if (notes) NotesDialog(vm, t) { notes = false }
     Box {
-        IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreHoriz, null, tint = Color.White, modifier = Modifier.size(28.dp)) }
+        IconButton(onClick = { menu = true }) { Icon(Icons.Rounded.MoreVert, null, tint = Color.White, modifier = Modifier.size(28.dp)) }
         GlassMenu(expanded = menu, onDismissRequest = { menu = false }) {
             DropdownMenuItem(
                 text = { Text(tr("Добавить в плейлист", "Add to playlist", "Додати в плейлист", "Pridať do playlistu")) },
@@ -523,31 +589,26 @@ private fun Bar(v: Float, grab: Float, modifier: Modifier, marks: List<Float> = 
     }
 }
 
-/** Перемотка: тап — сразу туда, тянуть — с отпусканием. Справа сколько осталось */
+/** Перемотка волной (WavySeek): идёт по плавным часам текста, а не рывками опроса плеера. Слева сколько прошло, справа длина */
 @UnstableApi
 @Composable
-private fun Seek(vm: AppState) {
-    var drag by remember { mutableStateOf<Float?>(null) }
+private fun Seek(vm: AppState, clock: LyrClock) {
     val dur = vm.duration.coerceAtLeast(1)
-    val v = drag ?: (vm.position.toFloat() / dur).coerceIn(0f, 1f)
-    val grab by animateFloatAsState(if (drag != null) 1f else 0f, tween(150), label = "grab")
-    Bar(
-        v, grab,
-        Modifier
-            .pointerInput(dur) { detectTapGestures { vm.seek(((it.x / size.width).coerceIn(0f, 1f) * dur).toLong()) } }
-            .pointerInput(dur) {
-                detectHorizontalDragGestures(
-                    onDragStart = { drag = (it.x / size.width).coerceIn(0f, 1f) },
-                    onDragEnd = { drag?.let { vm.seek((it * dur).toLong()) }; drag = null },
-                    onDragCancel = { drag = null },
-                ) { ch, _ -> drag = (ch.position.x / size.width).coerceIn(0f, 1f) }
-            },
+    val c = lerp(LocalAccent.current.c1, Color.White, 0.35f)
+    WavySeek(
+        progress = { (clock.pos * 1000 / dur).toFloat().coerceIn(0f, 1f) },
+        playing = vm.playing,
+        speed = app.blackhole.Eq.speed,
+        color = c,
+        label = { fmtDur((it * dur / 1000).toLong()).ifEmpty { "0:00" } },
+        onSeek = { vm.seek((it * dur).toLong()) },
         marks = vm.notes.map { (it.pos * 1000 / dur).toFloat() },
+        lite = LocalLite.current,
     )
-    val at = (v * dur / 1000).toLong()
-    Row(Modifier.fillMaxWidth()) {
-        Text(fmtDur(at).ifEmpty { "0:00" }, color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-        Text("−" + fmtDur((vm.duration / 1000 - at).coerceAtLeast(0)).ifEmpty { "0:00" }, color = Color.White.copy(alpha = 0.5f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    val at by remember(dur) { derivedStateOf { (clock.pos).toLong().coerceIn(0, dur / 1000) } }
+    Row(Modifier.fillMaxWidth().offset(y = (-6).dp)) {
+        Text(fmtDur(at).ifEmpty { "0:00" }, color = Color.White.copy(alpha = 0.55f), fontSize = 13.sp, modifier = Modifier.weight(1f))
+        Text(fmtDur(dur / 1000).ifEmpty { "0:00" }, color = Color.White.copy(alpha = 0.55f), fontSize = 13.sp)
     }
 }
 

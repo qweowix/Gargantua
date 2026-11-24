@@ -257,7 +257,7 @@ fun HomeScreen(vm: AppState) {
                 Column(Modifier.padding(horizontal = 12.dp).fillMaxWidth().liquid(RoundedCornerShape(26.dp), refraction = 12.dp).padding(vertical = 6.dp)) {
                     top.take(5).forEachIndexed { i, t ->
                         if (i > 0) GroupDivider(76.dp)
-                        TrackRow(vm, t, { vm.play(top, i) })
+                        TrackRow(vm, t, { vm.play(top, i, from = tr("Чаще всего", "Most played", "Найчастіше", "Najčastejšie")) })
                     }
                 }
             }
@@ -371,7 +371,7 @@ fun SearchScreen(vm: AppState) {
         val list = vm.shownResults
         if (list.isNotEmpty()) item { Section(tr("Треки", "Tracks", "Треки", "Skladby")) }
         itemsIndexed(list, key = { i, t -> "$i${t.key}" }) { i, t ->
-            Box(Modifier.animateItem()) { TrackRow(vm, t, { vm.play(list, i) }) }
+            Box(Modifier.animateItem()) { TrackRow(vm, t, { vm.play(list, i, from = tr("Поиск", "Search", "Пошук", "Hľadanie")) }) }
             // поиск по строчке: под треком — сама найденная строка
             if (vm.filter == 4) vm.lyrHits.getOrNull(i)?.let { Dim("«${it.line}»", Modifier.padding(start = 56.dp)) }
         }
@@ -472,8 +472,8 @@ fun TrackList(vm: AppState, title: String, sub: String, cover: String, tracks: L
                     horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    RoundButton(Icons.Rounded.Shuffle, tr("Вперемешку", "Shuffle", "Упереміш", "Náhodne")) { if (tracks.isNotEmpty()) vm.play(tracks, 0, shuffled = true) }
-                    PlayPill(tr("Слушать", "Play", "Слухати", "Počúvať"), tracks.isNotEmpty(), Modifier.weight(1f, fill = false).widthIn(min = 170.dp)) { vm.play(tracks, 0) }
+                    RoundButton(Icons.Rounded.Shuffle, tr("Вперемешку", "Shuffle", "Упереміш", "Náhodne")) { if (tracks.isNotEmpty()) vm.play(tracks, 0, shuffled = true, from = title) }
+                    PlayPill(tr("Слушать", "Play", "Слухати", "Počúvať"), tracks.isNotEmpty(), Modifier.weight(1f, fill = false).widthIn(min = 170.dp)) { vm.play(tracks, 0, from = title) }
                     actions()
                 }
             }
@@ -485,7 +485,7 @@ fun TrackList(vm: AppState, title: String, sub: String, cover: String, tracks: L
                 )
             }
             items(shown, key = { (i, t) -> "$i${t.key}" }) { (i, t) ->
-                Box(Modifier.animateItem()) { TrackRow(vm, t, { vm.play(tracks, i) }, inPlaylist = playlist, number = if (numbered) i + 1 else null) }
+                Box(Modifier.animateItem()) { TrackRow(vm, t, { vm.play(tracks, i, from = title) }, inPlaylist = playlist, number = if (numbered) i + 1 else null) }
             }
         }
         FastScroll(list)
@@ -631,16 +631,16 @@ private fun ArtistBody(vm: AppState, ar: Artist) {
                     horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    RoundButton(Icons.Rounded.Shuffle, tr("Вперемешку", "Shuffle", "Упереміш", "Náhodne"), 52.dp) { if (ar.top.isNotEmpty()) vm.play(ar.top, 0, shuffled = true) }
+                    RoundButton(Icons.Rounded.Shuffle, tr("Вперемешку", "Shuffle", "Упереміш", "Náhodne"), 52.dp) { if (ar.top.isNotEmpty()) vm.play(ar.top, 0, shuffled = true, from = ar.name) }
                     Box(
-                        Modifier.size(72.dp).pressable(ar.top.isNotEmpty()) { vm.play(ar.top, 0) }.shadow(16.dp, CircleShape).clip(CircleShape).background(Color.White),
+                        Modifier.size(72.dp).pressable(ar.top.isNotEmpty()) { vm.play(ar.top, 0, from = ar.name) }.shadow(16.dp, CircleShape).clip(CircleShape).background(Color.White),
                         contentAlignment = Alignment.Center,
                     ) { Icon(Icons.Rounded.PlayArrow, tr("Слушать", "Play", "Слухати", "Počúvať"), tint = Color.Black, modifier = Modifier.size(42.dp)) }
                     RoundButton(Icons.Rounded.Radio, tr("Радио", "Radio", "Радіо", "Rádio"), 52.dp) { ar.top.firstOrNull()?.let { vm.startRadio(it) } }
                 }
             }
             if (ar.top.isNotEmpty()) item { BigSection(tr("Популярное", "Top Songs", "Популярне", "Populárne")) }
-            itemsIndexed(ar.top) { i, t -> TrackRow(vm, t, { vm.play(ar.top, i) }) }
+            itemsIndexed(ar.top) { i, t -> TrackRow(vm, t, { vm.play(ar.top, i, from = ar.name) }) }
             if (ar.albums.isNotEmpty()) {
                 item { BigSection(tr("Альбомы", "Albums", "Альбоми", "Albumy")) }
                 item { CardRow(ar.albums, round = false) { vm.go(Screen.AlbumPage(it.id)) } }
@@ -790,7 +790,7 @@ fun StatsScreen(vm: AppState) {
         if (s.top.isNotEmpty()) {
             item { Section(tr("Треки", "Tracks", "Треки", "Skladby")) }
             val list = s.top.map { it.track }
-            itemsIndexed(s.top) { i, t -> TrackRow(vm, t.track, { vm.play(list, i) }, trailing = "${t.plays}×") }
+            itemsIndexed(s.top) { i, t -> TrackRow(vm, t.track, { vm.play(list, i, from = tr("Статистика", "Stats", "Статистика", "Štatistiky")) }, trailing = "${t.plays}×") }
         }
         item { Dim(tr("Всего: ${fmtLong(s.total)}", "Total: ${fmtLong(s.total)}", "Усього: ${fmtLong(s.total)}", "Spolu: ${fmtLong(s.total)}")) }
     }

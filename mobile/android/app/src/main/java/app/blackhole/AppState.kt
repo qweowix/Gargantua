@@ -537,7 +537,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val tracks = listOf(t) + list.filter { !(it.title == t.title && it.artist == t.artist) }
                 val n = createPlaylist("📻 ${t.title}", tracks)
                 go(Screen.Pl(n))
-                play(tracks, 0)
+                play(tracks, 0, from = n)
             }.onFailure { toast(tr("Радио не собралось", "Couldn't build a radio", "Радіо не зібралося", "Rádio sa nepodarilo poskladať")) }
         }
     }
@@ -679,7 +679,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /** Исходный порядок очереди до перемешки — по нему её и возвращаем */
     private var unshuffled: List<String> = emptyList()
 
-    fun play(tracks: List<Track>, index: Int, shuffled: Boolean = false) {
+    /** Откуда играет очередь — пишется сверху плеера («Мой плейлист», артист, «Поиск»…); пусто — «Очередь» */
+    var queueFrom by mutableStateOf("")
+
+    fun play(tracks: List<Track>, index: Int, shuffled: Boolean = false, from: String = "") {
+        queueFrom = from
         remote?.let { r ->
             // звук на другом устройстве — там и включаем
             val t = tracks.getOrNull(index) ?: return
