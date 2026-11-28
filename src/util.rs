@@ -198,12 +198,77 @@ pub fn stream_urls(urls: &[String], bg: bool) -> anyhow::Result<std::collections
             errs = e;
         }
     }
+    if errs.values().any(|e| ytdlp_stale(e)) {
+        ytdlp_update_bg(true);
+    }
     if got.is_empty() {
         if let Some(e) = errs.values().next() {
             anyhow::bail!("{}", ytdlp_error(e.as_bytes()));
         }
     }
     Ok(got)
+}
+
+// ── yt-dlp обновляется сам ──
+// YouTube то и дело меняет свой плеер, и старый yt-dlp перестаёт решать его JS-челлендж: ссылок на звук нет,
+// и на каждом треке «Requested format is not available» (так было с плеером b485e332 в ноябре 2026 — починили
+// в yt-dlp 2026.11.23 за день). Поэтому на старом не сидим: раз в сутки `yt-dlp -U` в фоне, а на такой ошибке —
+// сразу, но не чаще раза в час. Обновился — живые yt-dlp (ytw) перезапускаются уже новым. Сборки, которые
+// сами не обновляются (pip, пакет дистрибутива), просто отвечают, что не могут, — это видно в журнале
+
+/// Ошибка, которую обычно лечит свежий yt-dlp
+pub fn ytdlp_stale(e: &str) -> bool {
+    ["Requested format is not available", "Signature solving failed", "challenge", "Only images are available", "nsig extraction failed"].iter().any(|p| e.contains(p))
+}
+
+static YTDLP_UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// кого позвать, когда yt-dlp обновился (плеер показывает тост)
+pub static ON_YTDLP_UPDATE: OnceLock<fn(String)> = OnceLock::new();
+
+fn ytdlp_stamp() -> Option<PathBuf> {
+    Some(dirs::cache_dir()?.join("BlackHole").join("ytdlp_checked"))
+}
+
+/// Проверить обновление в фоне. urgent — уже ломается: можно раз в час, иначе — раз в сутки
+pub fn ytdlp_update_bg(urgent: bool) {
+    let every = if urgent { 3600 } else { 24 * 3600 };
+    let last: u64 = ytdlp_stamp().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    if now().saturating_sub(last) < every || YTDLP_UPDATING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // отметка сразу: упало обновление (нет сети, нет прав) — не долбим GitHub на каждом треке
+    if let Some(p) = ytdlp_stamp() {
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        let _ = std::fs::write(p, now().to_string());
+    }
+    std::thread::spawn(|| {
+        let r = ytdlp_update();
+        YTDLP_UPDATING.store(false, Ordering::SeqCst);
+        match r {
+            Ok(Some(v)) => {
+                crate::logln!("yt-dlp обновился до {v}");
+                crate::ytw::reset();
+                if let Some(f) = ON_YTDLP_UPDATE.get() {
+                    f(v);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => crate::logln!("обновление yt-dlp: {e:#}"),
+        }
+    });
+}
+
+/// `yt-dlp -U`: Some(версия) — обновился, None — уже свежий
+fn ytdlp_update() -> anyhow::Result<Option<String>> {
+    let out = command(&find_bin("yt-dlp").context("нет yt-dlp")?).arg("-U").output()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    if let Some(l) = text.lines().find(|l| l.starts_with("Updated yt-dlp to")) {
+        return Ok(Some(l.trim_start_matches("Updated yt-dlp to").trim().to_string()));
+    }
+    if let Some(l) = text.lines().find(|l| l.contains("ERROR")) {
+        anyhow::bail!("{}", l.trim());
+    }
+    Ok(None)
 }
 
 /// Пачка ссылок одним запуском yt-dlp: питон, куки и плеер YouTube грузятся один раз —
@@ -215,6 +280,9 @@ fn stream_urls_cli(urls: &[String]) -> anyhow::Result<std::collections::HashMap<
     let map: std::collections::HashMap<String, String> =
         String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_once(' ')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
     if map.is_empty() && !out.status.success() {
+        if ytdlp_stale(&String::from_utf8_lossy(&out.stderr)) {
+            ytdlp_update_bg(true);
+        }
         anyhow::bail!("{}", ytdlp_error(&out.stderr));
     }
     Ok(map)

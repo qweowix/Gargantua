@@ -4875,6 +4875,11 @@ fn main() -> Result<(), slint::PlatformError> {
     with(|a| a.scan_local());
     // живой yt-dlp поднимаем сразу: первый трек не будет ждать запуска Python и загрузки кук
     util::warm_ytdlp();
+    // YouTube меняет плеер — старый yt-dlp перестаёт доставать звук: раз в сутки обновляем его сами
+    let _ = util::ON_YTDLP_UPDATE.set(|v| {
+        post(move |a| a.toast(&tr!("yt-dlp обновился до {} — YouTube снова должен играть", "yt-dlp updated to {} — YouTube should play again", "yt-dlp оновився до {} — YouTube знову має грати", "yt-dlp sa aktualizoval na {} — YouTube by mal znova hrať", v)))
+    });
+    util::ytdlp_update_bg(false);
     with(|a| {
         a.refresh_home();
         a.build_home(false);

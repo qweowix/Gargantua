@@ -150,6 +150,12 @@ fn spawn(idle_secs: u32) -> Option<Worker> {
     Some(Worker { child, stdin, out })
 }
 
+/// Погасить живые yt-dlp: обновился сам yt-dlp — следующий запрос поднимет уже новый
+pub fn reset() {
+    *FG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *BG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// (ссылки, ошибки) по каждому url. None — живой yt-dlp недоступен: зовите обычный yt-dlp
 pub fn resolve(urls: &[String], args: &[String], bg: bool) -> Option<(HashMap<String, String>, HashMap<String, String>)> {
     let slot = if bg { &BG } else { &FG };
