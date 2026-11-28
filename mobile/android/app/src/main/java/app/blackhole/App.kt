@@ -66,6 +66,9 @@ class App : Application() {
         /** включили умное перемешивание — сервису пора подмешать первый трек, не дожидаясь смены трека */
         val smartKick = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
 
+        /** «Моя волна» играет: сервис докидывает порции и сообщает ядру, что дослушали, а что пропустили */
+        val wave = MutableStateFlow(false)
+
         /** таймер сна: время (мс от эпохи), когда музыка затихнет; -1 — после текущего трека; 0 — выключен */
         val sleepAt = MutableStateFlow(0L)
 

@@ -117,7 +117,7 @@ fn run(m: &str, a: &Value) -> Result<Value> {
                 }
             }
         }
-        "lyrics" => lyrics_for(&track(a)?, s(a, "spicy")),
+        "lyrics" => lyrics_for(&track(a)?, s(a, "spicy"), s(a, "prefer")),
         // перевод строк на язык интерфейса: null — текст уже на этом языке
         "translate" => {
             let lines: Vec<String> = serde_json::from_value(a["lines"].clone())?;
@@ -237,6 +237,24 @@ fn run(m: &str, a: &Value) -> Result<Value> {
             }
         }
 
+        // ── «Моя волна»: сессия живёт в ядре, сервис плеера докидывает порции и сообщает, дослушал ли ──
+        "wave_start" => {
+            let liked: Vec<Track> = serde_json::from_value(a["liked"].clone()).unwrap_or_default();
+            *wave_lock() = Some(crate::wave::Session::new(liked));
+            json!(wave_batch()?)
+        }
+        "wave_more" => json!(wave_batch()?),
+        "wave_fb" => {
+            if let Some(w) = wave_lock().as_mut() {
+                w.feedback(&track(a)?, a["skipped"].as_bool() == Some(true));
+            }
+            Value::Null
+        }
+        "wave_stop" => {
+            *wave_lock() = None;
+            Value::Null
+        }
+
         // ── аккаунт ──
         "account" => {
             let acc = cloud::account();
@@ -330,6 +348,32 @@ fn resolve(t: &Track) -> Result<String> {
     }
 }
 
+fn wave_lock() -> std::sync::MutexGuard<'static, Option<crate::wave::Session>> {
+    static W: Mutex<Option<crate::wave::Session>> = Mutex::new(None);
+    W.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Следующая порция волны: затравки по статистике, их радио параллельно, отбор
+fn wave_batch() -> Result<Vec<Track>> {
+    let st = stats_lock().with(&others_lock());
+    let skips = crate::taste::skipped_often();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    let seeds = wave_lock().as_ref().context("волна выключена")?.seeds(&st, &skips, now, seed);
+    if seeds.is_empty() {
+        bail!("мало статистики");
+    }
+    let radios: Vec<Vec<Track>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = seeds.iter().map(|t| sc.spawn(move || radio_for(t).unwrap_or_default())).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let out = wave_lock().as_mut().context("волна выключена")?.pick(&st, &skips, &seeds, radios, 20, now, seed.rotate_left(17));
+    if out.is_empty() {
+        bail!("радио не ответило");
+    }
+    Ok(out)
+}
+
 fn radio_for(t: &Track) -> Result<Vec<Track>> {
     let vid = match t.src {
         Src::Yt => t.id.clone(),
@@ -377,15 +421,15 @@ fn import(url: &str) -> Result<Value> {
 }
 
 /// Все источники параллельно, ждём не дольше 10 с, выбираем лучший — как decide_lyrics на ПК
-fn lyrics_for(t: &Track, spicy_key: &str) -> Value {
-    let (tx, rx) = mpsc::channel::<Option<lyrics::Found>>();
+fn lyrics_for(t: &Track, spicy_key: &str, prefer: &str) -> Value {
+    let (tx, rx) = mpsc::channel::<Vec<lyrics::Found>>();
     let mut n = 2;
     {
         let (tx, t) = (tx.clone(), t.clone());
         std::thread::spawn(move || {
             let lrclib = lyrics::Credit { provider: "LRCLIB".into(), ..Default::default() };
             let r = lyrics::fetch(&t.artist, &t.title, t.dur).map(|l| l.map(|lyr| lyrics::Found { lyr, credit: lrclib }));
-            let _ = tx.send(r.ok().flatten());
+            let _ = tx.send(r.ok().flatten().into_iter().collect());
         });
     }
     {
@@ -394,16 +438,16 @@ fn lyrics_for(t: &Track, spicy_key: &str) -> Value {
             Src::Sp => lyrics::Query::Url(t.url.clone()),
             _ => lyrics::Query::Meta { artist: t.artist.clone(), title: t.title.clone(), dur: t.dur },
         };
-        let tx = tx.clone();
+        let (tx, t) = (tx.clone(), t.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(lyrics::fetch_liriqo(&q).ok().flatten());
+            let _ = tx.send(lyrics::fetch_liriqo(&q, &t.artist, &t.title).unwrap_or_default());
         });
     }
     if let Some(k) = spicy::key(spicy_key) {
         n += 1;
         let (tx, t) = (tx.clone(), t.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(spicy::fetch(&t, &k).ok().flatten());
+            let _ = tx.send(spicy::fetch(&t, &k).ok().flatten().into_iter().collect());
         });
     }
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -414,17 +458,34 @@ fn lyrics_for(t: &Track, spicy_key: &str) -> Value {
             Err(_) => break,
         }
     }
-    let Some(f) = lyrics::choose(&all) else { return json!({ "kind": "none" }) };
+    let Some(f) = lyrics::choose(&all, prefer) else { return json!({ "kind": "none" }) };
     lyrics::index_put(t, &f.lyr);
+    // остальные источники — для выбора в экране текста (рисуются так же, переключаются без сети)
+    let alts: Vec<Value> = lyrics::options(&all)
+        .iter()
+        .map(|(f, other)| {
+            let mut v = lyrics_json(f);
+            v["provider"] = json!(f.credit.provider);
+            v["other"] = json!(other);
+            v
+        })
+        .collect();
+    let mut v = lyrics_json(&f);
+    v["provider"] = json!(f.credit.provider);
+    v["alts"] = json!(alts);
+    v
+}
+
+fn lyrics_json(f: &lyrics::Found) -> Value {
     let c = &f.credit;
     let credit = if c.via.is_empty() { c.provider.clone() } else { format!("{} · {}", c.provider, c.via) };
-    match f.lyr {
+    match &f.lyr {
         // строки как на ПК (концы, точки в проигрышах, дуэт справа); слова — отрезками [a, b) текста
         // в UTF-16, как считает Kotlin: слоги одного слова идут без пробела, их нельзя просто склеивать
         lyrics::Lyrics::Synced(lines) => json!({
             "kind": "synced",
             "credit": credit,
-            "lines": lyrics::display_lines(&lines).iter().map(|l| {
+            "lines": lyrics::display_lines(lines).iter().map(|l| {
                 let u16 = |byte: usize| l.text[..byte].encode_utf16().count();
                 let mut cursor = 0;
                 let words: Vec<Value> = l.words.iter().filter_map(|w| {

@@ -104,6 +104,12 @@ data class Lyrics(
     val credit: String = "",
     val lines: List<LyrLine> = emptyList(),
     val plain: List<String> = emptyList(),
+    /** провайдер этого текста ("Apple Music", "LRCLIB"…) — по нему выбирают источник */
+    val provider: String = "",
+    /** строки не сошлись с lrclib — другая версия трека: сама не выбирается, только вручную */
+    val other: Boolean = false,
+    /** все ответившие источники (лучший первым) — для выбора в экране текста */
+    val alts: List<Lyrics> = emptyList(),
 )
 
 @Serializable

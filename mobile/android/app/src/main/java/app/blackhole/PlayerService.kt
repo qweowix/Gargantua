@@ -222,12 +222,14 @@ class PlayerService : MediaSessionService() {
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) restartListen()
                 return
             }
+            waveFeedback()
             curKey = item?.mediaId
             flushListen()
             retries = 0
             listened = 0.0
             counted = false
             maybeAutoplay()
+            maybeWave()
             maybeSmart()
         }
 
@@ -578,9 +580,45 @@ class PlayerService : MediaSessionService() {
         player.addMediaItem(minOf(cur + 2 + (0..1).random(), n), t.item().withUri())
     }
 
+    private var waveAsking = false
+
+    /** Волна: трек, с которого ушли, — дослушан или пропущен (раньше 30 с и раньше трети). Ядро учится на этом */
+    private fun waveFeedback() {
+        if (!App.wave.value) return
+        val key = curKey ?: return
+        val t = indexOf(key)?.let { player.getMediaItemAt(it).track() } ?: return
+        if (listened < 1) return
+        val skipped = listened < 30 && (t.dur <= 0 || listened < t.dur / 3.0)
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    core("wave_fb") {
+                        put("track", t)
+                        put("skipped", kotlinx.serialization.json.JsonPrimitive(skipped))
+                    }
+                }
+            }
+        }
+    }
+
+    /** Волна: в очереди осталось мало — следующая порция в конец */
+    private fun maybeWave() {
+        if (!App.wave.value || waveAsking) return
+        if (player.repeatMode != Player.REPEAT_MODE_OFF || player.mediaItemCount - player.currentMediaItemIndex > 4) return
+        waveAsking = true
+        scope.launch {
+            val tracks = runCatching { withContext(Dispatchers.IO) { core("wave_more").to<List<Track>>() } }
+                .onFailure { BhLog.line("волна: $it") }.getOrNull()
+            waveAsking = false
+            if (tracks == null || !App.wave.value) return@launch
+            val have = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }.toSet()
+            player.addMediaItems(tracks.filter { it.key !in have }.map { it.item().withUri() })
+        }
+    }
+
     /** Очередь кончается — докидываем похожие по играющему (как «дальше похожее» на ПК) */
     private fun maybeAutoplay() {
-        if (!prefs.getBoolean("autoplay", true)) return
+        if (!prefs.getBoolean("autoplay", true) || App.wave.value) return
         if (player.repeatMode != Player.REPEAT_MODE_OFF || player.mediaItemCount - player.currentMediaItemIndex > 2) return
         val seed = player.currentMediaItem?.track() ?: return
         if (autoFor == seed.key) return

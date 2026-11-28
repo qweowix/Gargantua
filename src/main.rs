@@ -28,6 +28,7 @@ mod spotify;
 mod stats;
 mod update;
 mod util;
+mod wave;
 mod ytw;
 mod yandex;
 mod ytmusic;
@@ -37,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use slint::{ComponentHandle, Image, Model, Timer, TimerMode, VecModel};
@@ -197,6 +198,11 @@ struct App {
     lyr_rate: f64,
     lyr_still: [(i32, f32, Instant); 3], // по звучащим строкам: строка, заливка и когда та последний раз сдвинулась
     lyr_still_model: Rc<VecModel<f32>>,
+    // по звучащим строкам: строка, заливка, на которой та последний раз вставала, и сколько стояла (с) —
+    // спетые до остановки буквы осели и снова не поднимаются, когда пение пошло дальше
+    lyr_hold: [(i32, f32, f32); 3],
+    lyr_hold_model: Rc<VecModel<f32>>,
+    lyr_hold_calm_model: Rc<VecModel<f32>>,
     lyr_wrap: usize, // символов в ряду, считается от ширины колонки
     lyr_rank: (u8, u8), // насколько хорош показанный текст, см. Found::rank
     lyr_pending: u8, // сколько источников ещё не ответило
@@ -204,6 +210,7 @@ struct App {
     lyr_for: String,  // для какого трека загружен текст
     lyr_results: Vec<lyrics::Found>, // все ответившие источники — из них выбираем лучший
     lyr_decided: bool,
+    lyr_src_shown: String, // провайдер показанного текста
     lyr_deadline: Timer,
     was_fullscreen: bool,
     shuffle: bool,
@@ -267,6 +274,9 @@ struct App {
     local: Vec<Track>,
     local_model: Rc<VecModel<TrackItem>>,
     auto_for: String, // по какому треку уже подобрали «дальше похожее»
+    wave: Option<wave::Session>, // «Моя волна» играет: что было, что дослушал, что пропустил
+    wave_busy: bool,             // порция волны уже ищется
+    wave_keep: bool,             // очередь ставит сама волна — не выключать её
     // умное перемешивание: запас похожих треков, ключи уже подмешанных в очередь и когда последний раз искали
     smart_pool: Vec<Track>,
     smart_keys: HashSet<String>,
@@ -1330,8 +1340,19 @@ impl App {
         self.save();
         self.refresh_playlists();
         self.mark_playing();
-        if self.open_pl == Some(0) {
-            self.open_playlist(0);
+        self.reshow_pl(0);
+    }
+
+    /// Плейлист поменялся: если он открыт — перерисовать его строки. Страницу не переключаем: лайк или «в плейлист»
+    /// со страницы артиста раньше перекидывали в последний открытый плейлист (open_pl помнился и после ухода с него)
+    fn reshow_pl(&mut self, i: usize) {
+        if self.open_pl != Some(i) {
+            return;
+        }
+        if self.ui.get_page() == "playlist" {
+            self.open_playlist(i);
+        } else {
+            self.pl_rebuild();
         }
     }
 
@@ -1901,9 +1922,7 @@ impl App {
         };
         self.save();
         self.refresh_playlists();
-        if self.open_pl == Some(pl) {
-            self.open_playlist(pl);
-        }
+        self.reshow_pl(pl);
         self.toast(&msg);
     }
 
@@ -1948,9 +1967,7 @@ impl App {
                         let _ = std::fs::remove_file(old);
                     }
                     a.save();
-                    if a.open_pl == Some(i) {
-                        a.open_playlist(i);
-                    }
+                    a.reshow_pl(i);
                 }
                 Err(e) => a.toast(&tr!("Не вышло: {:#}", "Failed: {:#}", "Не вийшло: {:#}", "Nevyšlo to: {:#}", e)),
             });
@@ -2345,10 +2362,10 @@ impl App {
                     // первым — сам трек в исходном виде (с его сервисом и обложкой)
                     tracks.retain(|x| !(x.title == t.title && x.artist == t.artist));
                     tracks.insert(0, t.clone());
-                    let name = a.unique_name(&format!("📻 {}", t.title));
-                    a.store.playlists.push(Playlist { name, tracks: tracks.clone(), source: None, ..Default::default() });
-                    a.save();
-                    a.open_playlist(a.store.playlists.len() - 1);
+                    // только открываем: в плейлисты — кнопкой «Сохранить» на этой странице, если захочется
+                    a.push_nav();
+                    let sub = tr!("Радио · {} треков", "Radio · {} tracks", "Радіо · {} треків", "Rádio · {} skladieb", tracks.len());
+                    a.show_coll(Coll { title: format!("📻 {}", t.title), sub, cover: t.cover.clone(), tracks: tracks.clone() });
                     if a.current.as_ref().is_some_and(|c| c.same(&t)) {
                         // трек уже играет — не перезапускаем, просто подставляем радио следующим
                         a.source = tracks.clone();
@@ -2389,6 +2406,10 @@ impl App {
 
     fn play_queue(&mut self, q: Vec<Track>, idx: usize) {
         let Some(t) = q.get(idx).cloned() else { return };
+        // включили что-то своё — волна кончилась
+        if !self.wave_keep && self.wave.is_some() {
+            self.stop_wave(false);
+        }
         self.source = q;
         // без шафла "назад" ведёт к предыдущему по списку, в шафле истории ещё нет
         self.played = if self.shuffle { vec![] } else { self.source[..idx].to_vec() };
@@ -2410,7 +2431,11 @@ impl App {
         // ушёл с трека в первые 30 с и раньше трети — пропуск (для отпечатка вкуса)
         if let Some(c) = &self.current {
             if !self.restored && self.mirror.is_none() && !self.ui.get_loading() && self.pos > 0.5 {
-                taste::track_left(&key(c), self.pos < 30.0 && (self.dur <= 0.0 || self.pos < self.dur / 3.0));
+                let skipped = self.pos < 30.0 && (self.dur <= 0.0 || self.pos < self.dur / 3.0);
+                taste::track_left(&key(c), skipped);
+                if let Some(w) = &mut self.wave {
+                    w.feedback(c, skipped);
+                }
             }
         }
         self.end_xfade();
@@ -2881,6 +2906,7 @@ impl App {
                     self.fail_streak = 0;
                     self.prefetch();
                     self.maybe_autoplay();
+                    self.wave_more();
                     self.smart_feed();
                 }
                 if !loading && self.ui.get_playing() == paused {
@@ -3335,7 +3361,7 @@ impl App {
 
     /// Очередь кончается (остался последний трек) — подбираем похожие по играющему и докидываем в конец
     fn maybe_autoplay(&mut self) {
-        if !self.store.settings.autoplay || self.repeat > 0 || self.upnext.len() >= 2 {
+        if !self.store.settings.autoplay || self.repeat > 0 || self.upnext.len() >= 2 || self.wave.is_some() {
             return;
         }
         let Some(seed) = self.current.clone() else { return };
@@ -3358,6 +3384,83 @@ impl App {
                 a.upnext.extend(fresh);
                 a.queue_changed();
                 a.toast(&tr!("Дальше — похожее на «{}»", "Up next: tracks like “{}”", "Далі — схоже на «{}»", "Ďalej — podobné ako „{}“", seed.title));
+            });
+        });
+    }
+
+    // ── «Моя волна» ──
+
+    fn toggle_wave(&mut self) {
+        if self.wave.is_some() {
+            return self.stop_wave(true);
+        }
+        let liked = self.store.playlists.iter().find(|p| p.name == model::LIKED).map(|p| p.tracks.clone()).unwrap_or_default();
+        self.wave = Some(wave::Session::new(liked));
+        self.ui.set_wave_on(true);
+        self.toast(&tr!("Ловлю волну…", "Catching the wave…", "Ловлю хвилю…", "Chytám vlnu…"));
+        self.wave_fill(true);
+    }
+
+    fn stop_wave(&mut self, say: bool) {
+        self.wave = None;
+        self.ui.set_wave_on(false);
+        self.ui.set_wave_busy(false);
+        if say {
+            self.toast(&tr!("Волна выключена — доиграет то, что уже в очереди", "Wave off — what's queued will finish", "Хвилю вимкнено — догра те, що вже в черзі", "Vlna vypnutá — dohrá, čo je vo fronte"));
+        }
+    }
+
+    /// Очередь волны кончается — следующая порция
+    fn wave_more(&mut self) {
+        if self.wave.is_some() && !self.wave_busy && self.upnext.len() < 4 && self.repeat == 0 && self.mirror.is_none() {
+            self.wave_fill(false);
+        }
+    }
+
+    /// Порция волны: затравки по статистике сразу, радио по ним — в фоне (параллельно), отбор — по возвращении.
+    /// first — волну только включили: порция становится очередью и играет
+    fn wave_fill(&mut self, first: bool) {
+        let Some(w) = &self.wave else { return };
+        let st = self.stats.with(&self.stats_others);
+        let skips = taste::skipped_often();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        let seeds = w.seeds(&st, &skips, now, seed);
+        if seeds.is_empty() {
+            self.stop_wave(false);
+            return self.toast(&tr!("Волне пока не на что опереться — послушай пару треков", "Not enough to go on yet — listen to a few tracks", "Хвилі поки нема на що спертися — послухай пару треків", "Vlna sa zatiaľ nemá o čo oprieť — vypočuj si pár skladieb"));
+        }
+        self.wave_busy = true;
+        self.ui.set_wave_busy(true);
+        std::thread::spawn(move || {
+            let radios: Vec<Vec<Track>> = std::thread::scope(|sc| {
+                let hs: Vec<_> = seeds.iter().map(|t| sc.spawn(move || radio_for(t).map_err(|e| crate::logln!("волна по {}: {e:#}", t.title)).unwrap_or_default())).collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            });
+            post(move |a| {
+                a.wave_busy = false;
+                a.ui.set_wave_busy(false);
+                let Some(w) = &mut a.wave else { return };
+                let mut batch = w.pick(&st, &skips, &seeds, radios, 20, now, seed.rotate_left(17));
+                // и не то, что уже стоит в очереди
+                let queued: HashSet<String> = a.upnext.iter().chain(&a.current).map(wave::song).collect();
+                batch.retain(|t| !queued.contains(&wave::song(t)));
+                if batch.is_empty() {
+                    if first {
+                        a.stop_wave(false);
+                        a.toast(&tr!("Волна не поймалась — YouTube Music не ответил", "Couldn't catch the wave — YouTube Music didn't answer", "Хвиля не впіймалася — YouTube Music не відповів", "Vlna sa nechytila — YouTube Music neodpovedal"));
+                    }
+                    return;
+                }
+                if first {
+                    a.wave_keep = true;
+                    a.play_queue(batch, 0);
+                    a.wave_keep = false;
+                } else {
+                    a.source.extend(batch.iter().cloned());
+                    a.upnext.extend(batch);
+                    a.queue_changed();
+                }
             });
         });
     }
@@ -3769,6 +3872,8 @@ impl App {
         self.lyr_pending = if spicy_key.is_some() { 3 } else { 2 };
         self.lyr_results.clear();
         self.lyr_decided = false;
+        self.lyr_src_shown.clear();
+        self.ui.set_lyr_sources(Rc::new(VecModel::<LyrSrc>::default()).into());
         self.ui.set_lyr_credit(Default::default());
         self.ui.set_lyr_people(Rc::new(VecModel::<Credit>::default()).into());
         // ждём все источники, но Liriqo бывает думает долго — больше 10 с не ждём (поздний ответ см. late_lyrics)
@@ -3791,17 +3896,20 @@ impl App {
         if let Some(k) = spicy_key {
             let t = t.clone();
             std::thread::spawn(move || {
-                let r = spicy::fetch(&t, &k);
+                let r = spicy::fetch(&t, &k).map(|f| f.into_iter().collect());
                 post(move |a| a.lyrics_arrived(tok, "spicy", r));
             });
         }
+        {
+            let (artist, title) = (artist.clone(), title.clone());
+            std::thread::spawn(move || {
+                let lrclib = lyrics::Credit { provider: "LRCLIB".into(), ..Default::default() };
+                let r = lyrics::fetch(&artist, &title, dur).map(|l| l.map(|lyr| lyrics::Found { lyr, credit: lrclib }).into_iter().collect());
+                post(move |a| a.lyrics_arrived(tok, "lrclib", r));
+            });
+        }
         std::thread::spawn(move || {
-            let lrclib = lyrics::Credit { provider: "LRCLIB".into(), ..Default::default() };
-            let r = lyrics::fetch(&artist, &title, dur).map(|l| l.map(|lyr| lyrics::Found { lyr, credit: lrclib }));
-            post(move |a| a.lyrics_arrived(tok, "lrclib", r));
-        });
-        std::thread::spawn(move || {
-            let r = lyrics::fetch_liriqo(&q);
+            let r = lyrics::fetch_liriqo(&q, &artist, &title);
             post(move |a| a.lyrics_arrived(tok, "liriqo", r));
         });
         // большая обложка и размытый фон для экрана lyrics
@@ -3833,16 +3941,17 @@ impl App {
         });
     }
 
-    fn lyrics_arrived(&mut self, tok: u64, from: &'static str, r: Result<Option<lyrics::Found>>) {
+    fn lyrics_arrived(&mut self, tok: u64, from: &'static str, r: Result<Vec<lyrics::Found>>) {
         if self.lyr_gen != tok {
             return;
         }
         let found = r.unwrap_or_else(|e| {
             crate::logln!("lyrics {from}: {e:#}");
-            None
+            vec![]
         });
         self.lyr_results.extend(found);
         if self.lyr_decided {
+            self.show_lyr_sources();
             self.late_lyrics();
             return;
         }
@@ -3855,20 +3964,61 @@ impl App {
     fn decide_lyrics(&mut self) {
         self.lyr_decided = true;
         self.lyr_deadline.stop();
-        let chosen = lyrics::choose(&self.lyr_results);
+        let chosen = lyrics::choose(&self.lyr_results, &self.store.settings.lyr_src);
         self.lyr_rank = chosen.as_ref().map_or((0, 0), lyrics::Found::rank);
         self.apply_lyrics(chosen);
+    }
+
+    /// Список «откуда текст» в экране текста: «Авто» и все ответившие источники
+    fn show_lyr_sources(&self) {
+        let opts = lyrics::options(&self.lyr_results);
+        let pref = &self.store.settings.lyr_src;
+        let auto = tr!("Авто — лучший", "Auto — best", "Авто — найкращий", "Auto — najlepší");
+        let mut v = vec![LyrSrc { label: auto.into(), note: "".into(), on: pref.is_empty() || !opts.iter().any(|(f, _)| &f.credit.provider == pref) }];
+        for (f, other) in &opts {
+            let kind = match f.lyr.quality() {
+                4 => tr!("по словам", "word-synced", "по словах", "po slovách"),
+                3 | 2 => tr!("по строкам", "line-synced", "по рядках", "po riadkoch"),
+                _ => tr!("без таймингов", "unsynced", "без таймінгів", "bez časovania"),
+            };
+            let note = if *other { tr!("{} · другая версия", "{} · other version", "{} · інша версія", "{} · iná verzia", kind) } else { kind };
+            v.push(LyrSrc { label: f.credit.provider.as_str().into(), note: note.into(), on: &f.credit.provider == pref });
+        }
+        // одного источника выбирать не из чего
+        if opts.len() < 2 {
+            v.clear();
+        }
+        self.ui.set_lyr_sources(Rc::new(VecModel::from(v)).into());
+    }
+
+    /// Выбрали источник текста: 0 — авто, дальше — по списку. Запоминается для всех треков
+    fn pick_lyr_src(&mut self, i: usize) {
+        let opts = lyrics::options(&self.lyr_results);
+        let want = if i == 0 { String::new() } else { opts.get(i - 1).map(|(f, _)| f.credit.provider.clone()).unwrap_or_default() };
+        self.store.settings.lyr_src = want;
+        self.save();
+        let chosen = lyrics::choose(&self.lyr_results, &self.store.settings.lyr_src);
+        self.lyr_rank = chosen.as_ref().map_or((0, 0), lyrics::Found::rank);
+        if chosen.as_ref().map(|f| &f.credit.provider) != Some(&self.lyr_src_shown) {
+            self.apply_lyrics(chosen);
+        } else {
+            self.show_lyr_sources();
+        }
     }
 
     /// Источник ответил уже после дедлайна. Если его текст лучше — подменяем, но только пока это не видно:
     /// экран текста закрыт или строки ещё не начались. Иначе текст бы прыгал посреди песни
     fn late_lyrics(&mut self) {
-        let Some(chosen) = lyrics::choose(&self.lyr_results) else { return };
+        let pref = self.store.settings.lyr_src.clone();
+        let Some(chosen) = lyrics::choose(&self.lyr_results, &pref) else { return };
         let first = match &self.lyr {
             Some(d) => d.raw.first().map_or(0.0, |l| l.start),
             None => f64::MAX,
         };
-        if chosen.rank() > self.lyr_rank && (!self.ui.get_lyrics_open() || self.pos < first - 1.0) {
+        // опоздал выбранный вручную источник — тоже подменяем (пока не видно)
+        let wanted = !pref.is_empty() && chosen.credit.provider == pref && self.lyr_src_shown != pref;
+        let better = chosen.rank() > self.lyr_rank && (pref.is_empty() || self.lyr_src_shown != pref);
+        if (wanted || better) && (!self.ui.get_lyrics_open() || self.pos < first - 1.0) {
             crate::logln!("lyrics: {} опоздал, но текст лучше — подменяю", chosen.credit.provider);
             self.lyr_rank = chosen.rank();
             self.apply_lyrics(Some(chosen));
@@ -3876,12 +4026,14 @@ impl App {
     }
 
     fn apply_lyrics(&mut self, f: Option<lyrics::Found>) {
+        self.lyr_src_shown = f.as_ref().map(|f| f.credit.provider.clone()).unwrap_or_default();
         // показанный текст запоминаем для поиска по строчке
         if let (Some(f), Some(t)) = (&f, self.current.as_ref().filter(|t| key(t) == self.lyr_for)) {
             let (t, lyr) = (t.clone(), f.lyr.clone());
             std::thread::spawn(move || lyrics::index_put(&t, &lyr));
         }
         self.show_credit(f.as_ref().map(|f| &f.credit));
+        self.show_lyr_sources();
         match f.map(|f| f.lyr) {
             Some(lyrics::Lyrics::Synced(lines)) => {
                 self.lyr = Some(LyrData { raw: lines, words: vec![], starts: vec![], ends: vec![], fills: vec![], tops: vec![], bg: vec![], dots: vec![], cur: -2, cur_at: Instant::now(), tr: HashMap::new() });
@@ -4154,6 +4306,27 @@ impl App {
                 .collect();
             for (i, v) in still.into_iter().enumerate() {
                 self.lyr_still_model.set_row_data(i, v);
+                let (a, at) = (self.lyr_still[i].0, self.lyr_still[i].1);
+                let h = &mut self.lyr_hold[i];
+                if h.0 != a {
+                    *h = (a, -1.0, 0.0);
+                }
+                // встала заметно (волна начала оседать, как calm в LyricLine) — запоминаем где и насколько
+                if v > 0.2 {
+                    if (at - h.1).abs() > 1e-4 {
+                        h.1 = at;
+                        h.2 = 0.0;
+                    }
+                    h.2 = h.2.max(v);
+                }
+                let calm = ((h.2 - 0.2) / 0.3).clamp(0.0, 1.0);
+                let (hp, hc) = (h.1, calm);
+                if self.lyr_hold_model.row_data(i) != Some(hp) {
+                    self.lyr_hold_model.set_row_data(i, hp);
+                }
+                if self.lyr_hold_calm_model.row_data(i) != Some(hc) {
+                    self.lyr_hold_calm_model.set_row_data(i, hc);
+                }
             }
             self.ui.set_act_max(slots.last().map_or(cur, |s| s.0));
         }
@@ -4429,6 +4602,10 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_lyr_lines(lyr_model.clone().into());
     let lyr_still_model = Rc::new(VecModel::from(vec![0.0f32; 3]));
     ui.set_still(lyr_still_model.clone().into());
+    let lyr_hold_model = Rc::new(VecModel::from(vec![-1.0f32; 3]));
+    ui.set_hold_p(lyr_hold_model.clone().into());
+    let lyr_hold_calm_model = Rc::new(VecModel::from(vec![0.0f32; 3]));
+    ui.set_hold_calm(lyr_hold_calm_model.clone().into());
     ui.set_results(res_model.clone().into());
     ui.set_pl_tracks(pl_model.clone().into());
     ui.set_playlists(pls_model.clone().into());
@@ -4472,6 +4649,9 @@ fn main() -> Result<(), slint::PlatformError> {
         lyr_rate: 0.0,
         lyr_still: [(-1, 0.0, Instant::now()); 3],
         lyr_still_model: lyr_still_model.clone(),
+        lyr_hold: [(-1, -1.0, 0.0); 3],
+        lyr_hold_model,
+        lyr_hold_calm_model,
         lyr_wrap: 30,
         lyr_rank: (0, 0),
         lyr_pending: 0,
@@ -4479,6 +4659,7 @@ fn main() -> Result<(), slint::PlatformError> {
         lyr_for: String::new(),
         lyr_results: vec![],
         lyr_decided: false,
+        lyr_src_shown: String::new(),
         lyr_deadline: Timer::default(),
         was_fullscreen: false,
         shuffle: false,
@@ -4541,6 +4722,9 @@ fn main() -> Result<(), slint::PlatformError> {
         local: vec![],
         local_model: local_model.clone(),
         auto_for: String::new(),
+        wave: None,
+        wave_busy: false,
+        wave_keep: false,
         cover_pal: None,
         muted: None,
         rebinding: -1,
@@ -4992,6 +5176,12 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_key_action(|t, c, al, sh, m| with(|a| a.key_action(&t, c, al, sh, m)).unwrap_or_default().into());
     ui.on_home_refresh(|| {
         with(|a| a.build_home(true));
+    });
+    ui.on_toggle_wave(|| {
+        with(|a| a.toggle_wave());
+    });
+    ui.on_pick_lyr_src(|i| {
+        with(|a| a.pick_lyr_src(i.max(0) as usize));
     });
     ui.on_open_home(|| {
         with(|a| {

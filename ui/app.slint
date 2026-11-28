@@ -20,6 +20,13 @@ export struct Credit {
     url: string,
 }
 
+// источник текста в выпадашке экрана текста
+export struct LyrSrc {
+    label: string,
+    note: string,
+    on: bool,
+}
+
 export struct LyrRow {
     text: string,
     chars: [string], // буквы по отдельности — для анимаций рассыпания/сборки
@@ -1268,6 +1275,10 @@ component LyricLine inherits Rectangle {
     // заливка встала (дошла до конца ряда, а строка ещё звучит, или пауза между словами):
     // через 0.35 с поднятые буквы за полсекунды опускаются, а не висят в воздухе
     in property <float> still;
+    // где заливка вставала последний раз и насколько тогда осела волна: спетые до этого места буквы
+    // выше того уровня не поднимаются — раньше после паузы посреди строки они подпрыгивали снова
+    in property <float> hold: -1;
+    in property <float> hold-calm;
     property <float> calm: max(0, min(1, (root.still - 0.2) / 0.3));
     animate calm { duration: root.step; easing: linear; }
     // сколько волны осталось: пока строка звучит — пока заливка не встала; кончилась — плавно гаснет
@@ -1388,6 +1399,8 @@ component LyricLine inherits Rectangle {
         // то же без обрезки: когда поётся уже следующий ряд, волна этого убегает за его край со скоростью
         // пения, и последние буквы опускаются сразу, а не висят до конца всей строки
         property <float> run: (root.ps - row.a) / max(0.001, row.b - row.a);
+        // место остановки в буквах этого ряда
+        property <float> hold-edge: root.hold < 0 ? -1 : (root.hold - row.a) / max(0.001, row.b - row.a) * max(1, row.chars.length);
         property <bool> filling: root.active && root.karaoke && !root.line.empty && self.f > 0 && self.f < 1;
         // мягкий край заливки шириной 12%; стопы градиента должны идти по возрастанию,
         // иначе на нулевой заливке в начале ряда вылезает белый кусок
@@ -1542,7 +1555,7 @@ component LyricLine inherits Rectangle {
                 property <float> bump: self.dc >= 0 ? max(0, 1 - self.dc / 1.7) : max(0, 1 + self.dc / 2.9);
                 // волна как в Spicy Lyrics: буква у края заливки плавно раздувается (до +12%) и приподнимается,
                 // спетые оседают следом. Skia рисует с дробными позициями и сглаживанием, поэтому без округлений
-                property <float> swell: (1 - Math.cos(self.bump * 180deg)) / 2 * root.rest;
+                property <float> swell: (1 - Math.cos(self.bump * 180deg)) / 2 * (k + 0.5 < row-box.hold-edge ? min(root.rest, 1 - root.hold-calm) : root.rest);
                 property <length> lift: -3px * self.swell;
                 property <float> grow: 1 + 0.12 * self.swell;
                 // мягкий край заливки (полбуквы шириной) один на весь ряд и идёт через границы букв без остановок.
@@ -6482,6 +6495,8 @@ export component AppWindow inherits Window {
     in property <[LyrLine]> lyr-lines;
     in property <[string]> lyr-plain;
     in property <string> lyr-credit; // откуда текст — показываем всегда, пока виден текст
+    in property <[LyrSrc]> lyr-sources; // из чего выбрать текст (пусто — выбирать не из чего)
+    callback pick-lyr-src(int);
     in property <[Credit]> lyr-people;
     in property <string> spicy-key;
     in property <string> cookies;
@@ -6535,6 +6550,8 @@ export component AppWindow inherits Window {
         animation-tick()
     }
     in property <[float]> still; // сек, сколько заливка каждой звучащей строки (act0..2) стоит на месте
+    in property <[float]> hold-p;    // на какой заливке она последний раз вставала (-1 — не вставала)
+    in property <[float]> hold-calm; // насколько успела осесть волна за ту остановку, 0..1
     in property <int> act-max: -1;
     in property <int> lyr-prep: -1; // следующая строка, буквы которой заготовить заранее
     in property <int> lyr-jump: -1; // строки выше неё пропущены перемоткой — уходят без анимации
@@ -6660,6 +6677,9 @@ export component AppWindow inherits Window {
     callback stat-artist(int);
     // главная: миксы, быстрый подбор, недавнее, плейлисты, похожие артисты
     in property <string> home-hello;
+    in property <bool> wave-on;   // «Моя волна» играет
+    in property <bool> wave-busy; // ищет следующую порцию
+    callback toggle-wave();
     in property <[Card]> home-mixes;
     in property <[TrackItem]> home-quick;
     in property <[Card]> home-recent;
@@ -7141,6 +7161,96 @@ export component AppWindow inherits Window {
                                                     clicked => {
                                                         root.home-refresh();
                                                     }
+                                                }
+                                            }
+                                        }
+
+                                        // «Моя волна»: свет цветов темы медленно плывёт, пока волна играет
+                                        if !root.home-empty: wave-card := Rectangle {
+                                            height: 128px;
+                                            border-radius: 24px;
+                                            clip: true;
+                                            background: @linear-gradient(120deg, Theme.deep1 0%, Theme.deep2 100%);
+                                            border-width: 1px;
+                                            border-color: Theme.c1.transparentize(root.wave-on ? 0.5 : 0.8);
+                                            property <float> t: root.wave-on && !root.lite && !root.lyrics-open ? animation-tick() / 1s : 0;
+                                            property <float> press: wave-ta.pressed ? 0.88 : 1;
+                                            animate press { duration: 260ms; easing: ease-out-back; }
+                                            Rectangle {
+                                                width: 280px;
+                                                height: 280px;
+                                                x: parent.width * 0.12 + 70px * sin(parent.t * 31deg) - 140px;
+                                                y: 64px + 34px * cos(parent.t * 23deg) - 140px;
+                                                background: @radial-gradient(circle, Theme.c1.transparentize(0.4) 0%, Theme.c1.transparentize(1) 70%);
+                                            }
+
+                                            Rectangle {
+                                                width: 320px;
+                                                height: 320px;
+                                                x: parent.width * 0.55 + 90px * cos(parent.t * 19deg) - 160px;
+                                                y: 64px + 40px * sin(parent.t * 27deg) - 160px;
+                                                background: @radial-gradient(circle, Theme.c2.transparentize(0.5) 0%, Theme.c2.transparentize(1) 70%);
+                                            }
+
+                                            Rectangle {
+                                                width: 220px;
+                                                height: 220px;
+                                                x: parent.width * 0.85 + 60px * sin(parent.t * 37deg + 90deg) - 110px;
+                                                y: 64px + 30px * cos(parent.t * 41deg) - 110px;
+                                                background: @radial-gradient(circle, Theme.soft1.transparentize(0.55) 0%, Theme.soft1.transparentize(1) 70%);
+                                            }
+
+                                            HorizontalLayout {
+                                                padding-left: 24px;
+                                                padding-right: 24px;
+                                                spacing: 18px;
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    spacing: 4px;
+                                                    horizontal-stretch: 1;
+                                                    Text {
+                                                        text: @tr("Моя волна");
+                                                        color: #ffffff;
+                                                        font-size: 26px;
+                                                        font-weight: 800;
+                                                    }
+
+                                                    Text {
+                                                        text: root.wave-on ? (root.wave-busy ? @tr("Подбираю следующее…") : @tr("Играет и подстраивается: что дослушиваешь — больше, что пропускаешь — меньше")) : @tr("Бесконечный поток под твой вкус — новое вперемешку с любимым");
+                                                        color: #ffffffb3;
+                                                        font-size: 13px;
+                                                        wrap: word-wrap;
+                                                    }
+                                                }
+
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    Rectangle {
+                                                        width: 58px;
+                                                        height: 58px;
+                                                        border-radius: 29px;
+                                                        background: #ffffff;
+                                                        drop-shadow-blur: 18px;
+                                                        drop-shadow-color: Theme.c1.transparentize(0.4);
+                                                        transform-scale-x: wave-card.press;
+                                                        transform-scale-y: wave-card.press;
+                                                        wave-icon := PlayMorph {
+                                                            play: !root.wave-on;
+                                                            width: 26px;
+                                                            height: 26px;
+                                                            x: (parent.width - self.width) / 2 + (root.wave-on ? 0px : 2px);
+                                                            y: (parent.height - self.height) / 2;
+                                                            fill: Theme.deep1;
+                                                            transform-rotation: self.k * 180deg;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            wave-ta := TouchArea {
+                                                mouse-cursor: MouseCursor.pointer;
+                                                clicked => {
+                                                    root.toggle-wave();
                                                 }
                                             }
                                         }
@@ -11358,12 +11468,120 @@ export component AppWindow inherits Window {
                                 if root.lyr-credit != "": VerticalLayout {
                                     padding-top: 12px;
                                     spacing: 2px;
-                                    Text {
-                                        text: root.lyr-credit;
-                                        color: #ffffff66;
-                                        font-size: 12px;
-                                        horizontal-alignment: center;
-                                        wrap: word-wrap;
+                                    // откуда текст; источников несколько — по клику выпадашка, выбор запоминается
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        src-pill := Rectangle {
+                                            property <bool> can: root.lyr-sources.length > 1;
+                                            width: min(src-row.preferred-width, 300px);
+                                            height: 26px;
+                                            border-radius: 13px;
+                                            background: self.can && src-ta.has-hover ? #ffffff14 : #ffffff00;
+                                            border-width: self.can ? 1px : 0px;
+                                            border-color: #ffffff1a;
+                                            src-row := HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 6px;
+                                                Text {
+                                                    text: root.lyr-credit;
+                                                    color: #ffffff80;
+                                                    font-size: 12px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+
+                                                if src-pill.can: VerticalLayout {
+                                                    alignment: center;
+                                                    Path {
+                                                        width: 10px;
+                                                        height: 10px;
+                                                        viewbox-width: 24;
+                                                        viewbox-height: 24;
+                                                        commands: "M5 8l7 8 7-8z";
+                                                        fill: #ffffff80;
+                                                    }
+                                                }
+                                            }
+
+                                            src-ta := TouchArea {
+                                                mouse-cursor: src-pill.can ? MouseCursor.pointer : MouseCursor.default;
+                                                clicked => {
+                                                    if src-pill.can {
+                                                        src-pop.show();
+                                                    }
+                                                }
+                                            }
+
+                                            src-pop := PopupWindow {
+                                                width: 240px;
+                                                height: src-list.preferred-height;
+                                                x: (parent.width - self.width) / 2;
+                                                y: - self.height - 6px;
+                                                Rectangle {
+                                                    border-radius: 12px;
+                                                    background: #16141f;
+                                                    border-width: 1px;
+                                                    border-color: #ffffff1a;
+                                                    drop-shadow-blur: 24px;
+                                                    drop-shadow-color: #00000099;
+                                                }
+
+                                                src-list := VerticalLayout {
+                                                    padding: 6px;
+                                                    HorizontalLayout {
+                                                        padding-left: 10px;
+                                                        Text {
+                                                            text: @tr("Откуда брать текст");
+                                                            color: #ffffff66;
+                                                            font-size: 11px;
+                                                            height: 24px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+
+                                                    for o[i] in root.lyr-sources: Rectangle {
+                                                        height: 38px;
+                                                        border-radius: 8px;
+                                                        background: o-ta.has-hover ? #ffffff12 : #ffffff00;
+                                                        HorizontalLayout {
+                                                            padding-left: 10px;
+                                                            padding-right: 10px;
+                                                            spacing: 8px;
+                                                            VerticalLayout {
+                                                                alignment: center;
+                                                                horizontal-stretch: 1;
+                                                                Text {
+                                                                    text: o.label;
+                                                                    color: o.on ? Theme.soft1 : #ffffffdd;
+                                                                    font-size: 13px;
+                                                                    font-weight: o.on ? 700 : 400;
+                                                                }
+
+                                                                if o.note != "": Text {
+                                                                    text: o.note;
+                                                                    color: #ffffff59;
+                                                                    font-size: 11px;
+                                                                }
+                                                            }
+
+                                                            if o.on: Text {
+                                                                text: "✓";
+                                                                color: Theme.soft1;
+                                                                font-size: 14px;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+
+                                                        o-ta := TouchArea {
+                                                            clicked => {
+                                                                root.pick-lyr-src(i);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
 
                                     HorizontalLayout {
@@ -11434,6 +11652,8 @@ export component AppWindow inherits Window {
                             p: !root.lyr-clock ? (i == root.act0 ? root.p0 : i == root.act1 ? root.p1 : i == root.act2 ? root.p2 : 0)
                                 : i == root.act0 ? root.wfill(root.lyr-pos, root.w0) : i == root.act1 ? root.wfill(root.lyr-pos, root.w1) : i == root.act2 ? root.wfill(root.lyr-pos, root.w2) : 0;
                             still: i == root.act0 ? root.still[0] : i == root.act1 ? root.still[1] : i == root.act2 ? root.still[2] : 0;
+                            hold: i == root.act0 ? root.hold-p[0] : i == root.act1 ? root.hold-p[1] : i == root.act2 ? root.hold-p[2] : -1;
+                            hold-calm: i == root.act0 ? root.hold-calm[0] : i == root.act1 ? root.hold-calm[1] : i == root.act2 ? root.hold-calm[2] : 0;
                             // бэк-вокал, допетый раньше своей основной строки, — тоже спет, а не "следующая строка"
                             done: !(i == root.act0 || i == root.act1 || i == root.act2) && (i < root.lyr-cur || i < root.act-max || (line.bg && i <= root.lyr-bg-done));
                             karaoke: root.karaoke;

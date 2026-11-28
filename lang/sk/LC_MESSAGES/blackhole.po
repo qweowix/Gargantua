@@ -1723,3 +1723,18 @@ msgstr "piesní v hre: {}"
 
 msgid "серия {}"
 msgstr "séria {}"
+
+msgid "Моя волна"
+msgstr "Moja vlna"
+
+msgid "Подбираю следующее…"
+msgstr "Vyberám ďalšie…"
+
+msgid "Играет и подстраивается: что дослушиваешь — больше, что пропускаешь — меньше"
+msgstr "Hrá a prispôsobuje sa: viac toho, čo dopočúvaš, menej toho, čo preskakuješ"
+
+msgid "Бесконечный поток под твой вкус — новое вперемешку с любимым"
+msgstr "Nekonečný prúd podľa tvojho vkusu — nové premiešané s obľúbeným"
+
+msgid "Откуда брать текст"
+msgstr "Odkiaľ brať text"

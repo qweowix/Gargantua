@@ -121,6 +121,12 @@ fn skips() -> &'static Mutex<Skips> {
     S.get_or_init(|| Mutex::new(std::fs::read(skips_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()))
 }
 
+/// Треки, которые ты обычно пропускаешь (включал хотя бы дважды и в 60% случаев ушёл почти сразу) — «Моя волна» их не даёт
+pub fn skipped_often() -> HashSet<String> {
+    let s = skips().lock().unwrap();
+    s.started.iter().filter(|(k, &n)| n >= 2 && s.skipped.get(*k).copied().unwrap_or(0) as f32 >= 0.6 * n as f32).map(|(k, _)| k.clone()).collect()
+}
+
 /// Трек сменился: skipped — ушли с него раньше 30 с и раньше трети
 pub fn track_left(key: &str, skipped: bool) {
     let mut s = skips().lock().unwrap();

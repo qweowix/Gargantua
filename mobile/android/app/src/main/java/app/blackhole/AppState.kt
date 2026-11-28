@@ -363,6 +363,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
         return n
     }
 
+    /** Подборку (радио, альбом, микс) — в свои плейлисты, оставаясь на этой же странице */
+    fun saveAsPlaylist(name: String, tracks: List<Track>) {
+        val n = createPlaylist(name, tracks)
+        toast(tr("Сохранил как плейлист «$n»", "Saved as playlist “$n”", "Зберіг як плейлист «$n»", "Uložené ako playlist „$n“"))
+    }
+
     fun renamePlaylist(old: String, name: String, desc: String) {
         val i = playlists.indexOfFirst { it.name == old }.takeIf { it >= 0 } ?: return
         val n = if (name.isNotBlank() && name.trim() != old) uniqueName(name) else old
@@ -535,8 +541,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val r = runCatching { core("radio") { put("track", t) }.to<List<Track>>() }
             r.onSuccess { list ->
                 val tracks = listOf(t) + list.filter { !(it.title == t.title && it.artist == t.artist) }
-                val n = createPlaylist("📻 ${t.title}", tracks)
-                go(Screen.Pl(n))
+                // только открываем: в плейлисты — кнопкой «Сохранить» на этой странице, если захочется
+                val n = "📻 ${t.title}"
+                go(Screen.Tracks(n, tr("Радио · ${tracks.size} треков", "Radio · ${tracks.size} tracks", "Радіо · ${tracks.size} треків", "Rádio · ${tracks.size} skladieb"), t.cover, tracks))
                 play(tracks, 0, from = n)
             }.onFailure { toast(tr("Радио не собралось", "Couldn't build a radio", "Радіо не зібралося", "Rádio sa nepodarilo poskladať")) }
         }
@@ -682,8 +689,48 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /** Откуда играет очередь — пишется сверху плеера («Мой плейлист», артист, «Поиск»…); пусто — «Очередь» */
     var queueFrom by mutableStateOf("")
 
-    fun play(tracks: List<Track>, index: Int, shuffled: Boolean = false, from: String = "") {
+    // ── «Моя волна»: сессия в ядре, порции докидывает сервис плеера (играет и со свёрнутым приложением) ──
+    var waveOn by mutableStateOf(false)
+        private set
+    var waveBusy by mutableStateOf(false)
+        private set
+
+    fun toggleWave() {
+        if (waveBusy) return
+        if (waveOn) {
+            stopWave()
+            return toast(tr("Волна выключена — доиграет то, что уже в очереди", "Wave off — what's queued will finish", "Хвилю вимкнено — догра те, що вже в черзі", "Vlna vypnutá — dohrá, čo je vo fronte"))
+        }
+        waveBusy = true
+        viewModelScope.launch {
+            val liked = playlists.firstOrNull { it.name == LIKED }?.tracks.orEmpty()
+            val r = runCatching { core("wave_start") { put("liked", json.encodeToJsonElement(liked)) }.to<List<Track>>() }
+            waveBusy = false
+            r.onSuccess { list ->
+                play(list, 0, from = tr("Моя волна", "My Wave", "Моя хвиля", "Moja vlna"), wave = true)
+            }.onFailure { e ->
+                toast(
+                    if ((e as? CoreError)?.code?.contains("статистики") == true) tr("Волне пока не на что опереться — послушай пару треков", "Not enough to go on yet — listen to a few tracks", "Хвилі поки нема на що спертися — послухай пару треків", "Vlna sa zatiaľ nemá o čo oprieť — vypočuj si pár skladieb")
+                    else tr("Волна не поймалась — YouTube Music не ответил", "Couldn't catch the wave — YouTube Music didn't answer", "Хвиля не впіймалася — YouTube Music не відповів", "Vlna sa nechytila — YouTube Music neodpovedal"),
+                )
+            }
+        }
+    }
+
+    private fun stopWave() {
+        waveOn = false
+        App.wave.value = false
+        viewModelScope.launch { runCatching { core("wave_stop") } }
+    }
+
+    fun play(tracks: List<Track>, index: Int, shuffled: Boolean = false, from: String = "", wave: Boolean = false) {
         queueFrom = from
+        // включили что-то своё — волна кончилась
+        if (!wave && waveOn) stopWave()
+        if (wave) {
+            waveOn = true
+            App.wave.value = remote == null // на другом устройстве порции не докидываем: играет только первая
+        }
         remote?.let { r ->
             // звук на другом устройстве — там и включаем
             val t = tracks.getOrNull(index) ?: return
@@ -1159,17 +1206,39 @@ class AppState(app: Application) : AndroidViewModel(app) {
         t ?: return
         // уже находили — сразу из памяти
         lyrCache[t.key]?.let {
-            lyrics = it
+            lyrics = pickLyr(it)
             translateLyrics(false)
             return
         }
         lyrJob = viewModelScope.launch {
-            val found = runCatching { core("lyrics") { put("track", t); put("spicy", JsonPrimitive(spicyKey)) }.to<Lyrics>() }.getOrDefault(Lyrics())
+            val found = runCatching { core("lyrics") { put("track", t); put("spicy", JsonPrimitive(spicyKey)); put("prefer", JsonPrimitive(lyrSrc)) }.to<Lyrics>() }.getOrDefault(Lyrics())
             if (found.kind != "none") {
                 lyrCache[t.key] = found
                 if (lyrCache.size > 30) lyrCache.remove(lyrCache.keys.first())
             }
-            lyrics = found
+            lyrics = pickLyr(found)
+            translateLyrics(false)
+        }
+    }
+
+    /** Откуда брать текст (провайдер, выбирается в экране текста); пусто — лучший. Помнится для всех треков */
+    var lyrSrc by mutableStateOf(prefs.getString("lyr_src", "") ?: "")
+        private set
+
+    /** Какой из найденных показать: выбранный источник, если он ответил, иначе лучший той же версии трека */
+    private fun pickLyr(l: Lyrics): Lyrics {
+        if (l.alts.isEmpty()) return l
+        val a = l.alts.firstOrNull { lyrSrc.isNotEmpty() && it.provider == lyrSrc } ?: l.alts.firstOrNull { !it.other } ?: return l
+        return a.copy(alts = l.alts)
+    }
+
+    fun pickLyrSrc(p: String) {
+        lyrSrc = p
+        prefs.edit { putString("lyr_src", p) }
+        val l = lyrics ?: return
+        val next = pickLyr(l)
+        if (next.provider != l.provider) {
+            lyrics = next
             translateLyrics(false)
         }
     }

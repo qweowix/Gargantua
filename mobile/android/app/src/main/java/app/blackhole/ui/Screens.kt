@@ -228,6 +228,8 @@ fun HomeScreen(vm: AppState) {
                 )
             }
         }
+        // «Моя волна» — когда есть, на что опереться
+        if (vm.stats.top.isNotEmpty() || vm.home.mixes.isNotEmpty()) item { WaveCard(vm) }
         if (vm.home.mixes.isEmpty()) {
             item {
                 if (vm.homeLoading) Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -565,7 +567,7 @@ fun AlbumScreen(vm: AppState, id: String) {
     }
     Loaded(album, failed, tr("Не загрузилось", "Couldn't load", "Не завантажилося", "Nenačítalo sa")) { al ->
         TrackList(vm, al.title, al.sub, al.cover, al.tracks, numbered = true) {
-            RoundButton(Icons.Rounded.Add, tr("Сохранить как плейлист", "Save as playlist", "Зберегти як плейлист", "Uložiť ako playlist")) { vm.go(Screen.Pl(vm.createPlaylist(al.title, al.tracks))) }
+            RoundButton(Icons.Rounded.Add, tr("Сохранить как плейлист", "Save as playlist", "Зберегти як плейлист", "Uložiť ako playlist")) { vm.saveAsPlaylist(al.title, al.tracks) }
         }
     }
 }

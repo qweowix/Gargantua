@@ -28,6 +28,16 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import app.blackhole.Lyrics
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -212,6 +222,59 @@ private fun restOf(l: LyrLine, pos: Double): Float {
 @UnstableApi
 @Composable
 fun LyricsView(vm: AppState, clock: LyrClock) {
+    Box(Modifier.fillMaxSize()) {
+        LyricsBody(vm, clock)
+        vm.lyrics?.let { SourcePicker(vm, it, Modifier.align(Alignment.TopEnd).padding(end = 12.dp, top = 2.dp)) }
+    }
+}
+
+/** Откуда текст: таблетка с провайдером, по нажатию — все ответившие источники. Выбор помнится для всех треков */
+@UnstableApi
+@Composable
+private fun SourcePicker(vm: AppState, l: Lyrics, modifier: Modifier) {
+    if (l.alts.size < 2) return
+    var open by remember { mutableStateOf(false) }
+    Box(modifier) {
+        Row(
+            Modifier.clip(RoundedCornerShape(50)).background(Color.White.copy(alpha = 0.12f)).clickable { open = true }.padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(l.provider, color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Icon(Icons.Rounded.ArrowDropDown, null, tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(18.dp))
+        }
+        GlassMenu(expanded = open, onDismissRequest = { open = false }) {
+            Text(tr("Откуда брать текст", "Lyrics source", "Звідки брати текст", "Odkiaľ brať text"), color = Pal.dim, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+            val auto = vm.lyrSrc.isEmpty() || l.alts.none { it.provider == vm.lyrSrc }
+            DropdownMenuItem(
+                text = { Text(tr("Авто — лучший", "Auto — best", "Авто — найкращий", "Auto — najlepší")) },
+                trailingIcon = { if (auto) Icon(Icons.Rounded.Check, null) },
+                onClick = { open = false; vm.pickLyrSrc("") },
+            )
+            l.alts.forEach { a ->
+                val kind = when {
+                    a.kind == "plain" -> tr("без таймингов", "unsynced", "без таймінгів", "bez časovania")
+                    a.lines.count { it.words.isNotEmpty() } * 2 > a.lines.size -> tr("по словам", "word-synced", "по словах", "po slovách")
+                    else -> tr("по строкам", "line-synced", "по рядках", "po riadkoch")
+                }
+                val note = if (a.other) kind + tr(" · другая версия", " · other version", " · інша версія", " · iná verzia") else kind
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(a.provider, fontWeight = if (a.provider == vm.lyrSrc) FontWeight.Bold else FontWeight.Normal)
+                            Text(note, fontSize = 11.sp, color = Pal.dim)
+                        }
+                    },
+                    trailingIcon = { if (!auto && a.provider == vm.lyrSrc) Icon(Icons.Rounded.Check, null) },
+                    onClick = { open = false; vm.pickLyrSrc(a.provider) },
+                )
+            }
+        }
+    }
+}
+
+@UnstableApi
+@Composable
+private fun LyricsBody(vm: AppState, clock: LyrClock) {
     val l = vm.lyrics
     when {
         l == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
@@ -312,6 +375,9 @@ private fun LyricLine(line: LyrLine, idx: Int, cur: State<Int>, clock: LyrClock,
     val unsung = Color.White.copy(alpha = 0.5f)
     // показанный край заливки: [край, позиция трека на прошлом кадре]
     val shown = remember(line) { doubleArrayOf(-1.0, 0.0) }
+    // насколько поднята каждая уже спетая буква: спетая может только оседать. Иначе после паузы посреди строки
+    // волна возвращалась в полную силу, и её хвост снова поднимал буквы, спетые пару секунд назад
+    val settled = remember(line) { FloatArray(line.text.length + 1) { 2f } }
     Column(
         Modifier
             .fillMaxWidth()
@@ -344,7 +410,9 @@ private fun LyricLine(line: LyrLine, idx: Int, cur: State<Int>, clock: LyrClock,
                 // Перемотка или первый кадр — сразу на место
                 val target = edgeOf(line, pos)
                 val dt = pos - shown[1]
-                shown[0] = if (shown[0] < 0 || dt < 0 || dt > 0.5) target else shown[0] + (target - shown[0]) * (1 - exp(-dt / 0.09))
+                val jump = shown[0] < 0 || dt < 0 || dt > 0.5
+                if (jump) settled.fill(2f)
+                shown[0] = if (jump) target else shown[0] + (target - shown[0]) * (1 - exp(-dt / 0.09))
                 shown[1] = pos
                 val edge = shown[0]
                 // после конца строки волна и ореол гаснут за 0.6 с
@@ -353,7 +421,11 @@ private fun LyricLine(line: LyrLine, idx: Int, cur: State<Int>, clock: LyrClock,
                     val box = lay.getBoundingBox(i)
                     val dc = i + 0.5 - edge
                     val bump = if (dc >= 0) max(0.0, 1 - dc / 1.7) else max(0.0, 1 + dc / 2.9)
-                    val swell = ((1 - cos(bump * PI)) / 2).toFloat() * rest
+                    var swell = ((1 - cos(bump * PI)) / 2).toFloat() * rest
+                    if (dc < 0) {
+                        swell = min(swell, settled[i])
+                        settled[i] = swell
+                    } else settled[i] = 2f
                     val lf = (edge - i).coerceIn(0.0, 1.0).toFloat()
                     val lift = -style.fontSize.toPx() * 0.09f * swell
                     val grow = 1 + 0.12f * swell

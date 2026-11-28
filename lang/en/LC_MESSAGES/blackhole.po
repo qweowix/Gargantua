@@ -1723,3 +1723,18 @@ msgstr "songs in the game: {}"
 
 msgid "серия {}"
 msgstr "streak {}"
+
+msgid "Моя волна"
+msgstr "My Wave"
+
+msgid "Подбираю следующее…"
+msgstr "Picking what's next…"
+
+msgid "Играет и подстраивается: что дослушиваешь — больше, что пропускаешь — меньше"
+msgstr "Playing and adapting: more of what you finish, less of what you skip"
+
+msgid "Бесконечный поток под твой вкус — новое вперемешку с любимым"
+msgstr "An endless stream tuned to your taste — new finds mixed with favorites"
+
+msgid "Откуда брать текст"
+msgstr "Lyrics source"

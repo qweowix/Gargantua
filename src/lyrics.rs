@@ -53,31 +53,84 @@ impl Found {
     }
 }
 
-/// Выбирает лучший текст из всех ответивших источников. lrclib — якорь: он подогнан под длительность
-/// нашего трека, остальные выравниваются по нему, а другая версия трека (не сошлись строки) отсеивается
-pub fn choose(all: &[Found]) -> Option<Found> {
-    let anchor = all.iter().find(|f| f.credit.provider == "LRCLIB").and_then(|f| match &f.lyr {
+/// Все ответившие источники для выбора вручную: по одному на провайдера (лучший из его вариантов), выровненные
+/// по lrclib. lrclib — якорь: он подогнан под длительность нашего трека, остальные сдвигаются по нему, а у какого
+/// строки не сошлись — это другая версия трека (флаг true): сам по себе он не выбирается, только вручную
+pub fn options(all: &[Found]) -> Vec<(Found, bool)> {
+    let anchor = all.iter().find(|f| f.credit.provider == "LRCLIB" && f.credit.via.is_empty()).and_then(|f| match &f.lyr {
         Lyrics::Synced(l) => Some(l),
         _ => None,
     });
-    all.iter()
-        .filter_map(|f| {
-            let mut f = f.clone();
-            if let (Some(anchor), Lyrics::Synced(lines)) = (anchor, &mut f.lyr) {
-                if f.credit.provider != "LRCLIB" {
-                    let Some(off) = offset(lines, anchor) else {
-                        eprintln!("lyrics: у {} другая версия трека, пропускаю", f.credit.provider);
-                        return None;
-                    };
-                    if off.abs() > 0.1 {
+    let mut out: Vec<(Found, bool)> = vec![];
+    for f in all {
+        let mut f = f.clone();
+        let mut other = false;
+        if let (Some(anchor), Lyrics::Synced(lines)) = (anchor, &mut f.lyr) {
+            if !(f.credit.provider == "LRCLIB" && f.credit.via.is_empty()) {
+                match offset(lines, anchor) {
+                    None => {
+                        eprintln!("lyrics: у {} другая версия трека", f.credit.provider);
+                        other = true;
+                    }
+                    Some(off) if off.abs() > 0.1 => {
                         eprintln!("lyrics: сдвигаю {} на {off:.2} с", f.credit.provider);
                         shift(lines, off);
                     }
+                    _ => {}
                 }
             }
-            Some(f)
+        }
+        match out.iter_mut().find(|(o, _)| o.credit.provider == f.credit.provider) {
+            Some(o) if (!other, f.rank()) > (!o.1, o.0.rank()) => *o = (f, other),
+            Some(_) => {}
+            None => out.push((f, other)),
+        }
+    }
+    out.sort_by_key(|(f, other)| std::cmp::Reverse((!other, f.rank())));
+    out
+}
+
+/// Какой текст показать: источник, выбранный в настройках (prefer — имя провайдера), если он ответил,
+/// иначе лучший из той же версии трека
+pub fn choose(all: &[Found], prefer: &str) -> Option<Found> {
+    let opts = options(all);
+    if !prefer.is_empty() {
+        if let Some((f, _)) = opts.iter().find(|(f, _)| f.credit.provider == prefer) {
+            return Some(f.clone());
+        }
+    }
+    opts.into_iter().find(|(_, other)| !other).map(|(f, _)| f)
+}
+
+/// Тот ли это исполнитель: у двух песен с одним названием от разных артистов текст разный. ours — наш артист
+/// и название (у YouTube артист бывает в названии: «Артист - Трек» на чужом канале). Разные алфавиты
+/// (Скриптонит / Scriptonite) сравнить нельзя — тогда верим
+pub fn artist_ok(ours: &str, title: &str, theirs: &str) -> bool {
+    let theirs = clean(theirs);
+    if norm(&theirs).is_empty() || norm(ours).is_empty() {
+        return true;
+    }
+    let hay = norm(&format!("{ours} {title}"));
+    let mine = norm(crate::model::first_artist(&clean(ours)));
+    let lower = theirs.to_lowercase();
+    let parts = [",", "&", " feat", " ft.", " x ", ";", " и ", " and ", "/"].iter().fold(vec![lower], |v, sep| v.iter().flat_map(|p| p.split(sep).map(String::from).collect::<Vec<_>>()).collect());
+    if parts.iter().map(|p| norm(p)).any(|p| p.chars().count() >= 2 && (hay.contains(&p) || (!mine.is_empty() && p.contains(&mine)))) {
+        return true;
+    }
+    let script = |s: &str| {
+        s.chars().find(|c| c.is_alphabetic()).map_or(0, |c| match c as u32 {
+            0x41..=0x24F => 1,
+            0x400..=0x52F => 2,
+            _ => 3,
         })
-        .max_by_key(Found::rank)
+    };
+    script(ours) != script(&theirs)
+}
+
+/// И название то же (lrclib в поиске отдаёт и другие песни того же артиста)
+fn title_ok(ours: &str, theirs: &str) -> bool {
+    let (a, b) = (norm(&clean(ours)), norm(&clean(theirs)));
+    a.is_empty() || b.is_empty() || a.contains(&b) || b.contains(&a)
 }
 
 /// Перевод строк текста на язык интерфейса (бесплатный эндпоинт Google Translate, без ключа).
@@ -261,7 +314,13 @@ pub fn fetch(artist: &str, title: &str, dur: u64) -> Result<Option<Lyrics>> {
     }
 
     // 2. поиск: синхронный текст с близкой длительностью в приоритете
-    let close = |x: &Value| dur == 0 || x["duration"].as_f64().is_some_and(|xd| (xd - dur as f64).abs() < 8.0);
+    // и тот же исполнитель: по одному названию ищется и чужая песня с таким же именем
+    let close = |x: &Value| {
+        let near = dur == 0 || x["duration"].as_f64().is_some_and(|xd| (xd - dur as f64).abs() < 8.0);
+        let who = x["artistName"].as_str().unwrap_or("");
+        let what = x["trackName"].as_str().unwrap_or("");
+        near && pairs.iter().any(|(a, t)| artist_ok(a, t, who) && title_ok(t, what))
+    };
     let mut queries: Vec<String> = pairs.iter().map(|(a, t)| format!("{a} {t}")).collect();
     queries.extend(pairs.iter().skip(1).map(|(_, t)| t.clone()));
     for q in queries {
@@ -310,18 +369,39 @@ pub enum Query {
 }
 
 /// Liriqo (api.liriqo-alfarrizi.my.id) сам опрашивает Apple Music, Musixmatch, QQ, KuGou, lrclib...
-/// и отдаёт тайминги вплоть до слогов. Берём трек с самыми точными таймингами.
-pub fn fetch_liriqo(q: &Query) -> Result<Option<Found>> {
+/// и отдаёт тайминги вплоть до слогов. Отдаём все варианты (лучший первым) — из них выбирают вручную;
+/// чужого исполнителя (artist, title — наш трек) выкидываем
+pub fn fetch_liriqo(q: &Query, artist: &str, title: &str) -> Result<Vec<Found>> {
     let (k, v) = match q {
         Query::Video(id) => ("v", id.clone()),
         Query::Url(u) => ("url", u.clone()),
         Query::Meta { artist, title, dur } => ("meta", format!("{}\n{}\n{dur}", clean(artist), clean(title))),
     };
+    let mine = |t: &Value| {
+        let ok = artist_ok(artist, title, t["artist"].as_str().unwrap_or(""));
+        if !ok {
+            crate::logln!("lyrics: {} — чужой исполнитель «{}», пропускаю", provider_name(t["provider"].as_str().unwrap_or("?")), t["artist"].as_str().unwrap_or(""));
+        }
+        ok
+    };
+    let parse_all = |tracks: &[Value]| {
+        let mut v: Vec<Found> = tracks
+            .iter()
+            // lrclib_wordsync — слова там просто размазаны по строке пропорционально, это не тайминги
+            .filter(|t| t["provider"].as_str() != Some("lrclib_wordsync") && mine(t))
+            .filter_map(parse_liriqo)
+            .collect();
+        v.sort_by_key(|f| std::cmp::Reverse(f.rank()));
+        v
+    };
     // удачный ответ кешируем на диск: сервер Liriqo бывает отвечает по 15–20 с или 503,
-    // и тогда показывался текст похуже. Со второго раза — сразу хороший
+    // и тогда показывался текст похуже. Со второго раза — сразу хороший. Раньше в кеше лежал один вариант, теперь все
     let name = format!("{k}\n{v}");
     if let Some(t) = cache_get(&name, FOREVER) {
-        return Ok(parse_liriqo(&t));
+        return Ok(match &t {
+            Value::Array(a) => parse_all(a.as_slice()),
+            one => parse_all(std::slice::from_ref(one)),
+        });
     }
     let mut req = agent().get("https://api.liriqo-alfarrizi.my.id/v1/lyrics").set("User-Agent", "BlackHole/0.1").timeout(Duration::from_secs(40));
     req = match q {
@@ -346,20 +426,12 @@ pub fn fetch_liriqo(q: &Query) -> Result<Option<Found>> {
         }
     };
     let d = if v["data"].is_object() { &v["data"] } else { &v };
-    let best = d["tracks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        // lrclib_wordsync — слова там просто размазаны по строке пропорционально, это не тайминги
-        .filter(|t| t["provider"].as_str() != Some("lrclib_wordsync"))
-        .filter_map(|t| Some((t, parse_liriqo(t)?)))
-        .max_by_key(|(_, f)| f.rank());
-    if let Some((t, f)) = &best {
-        if f.lyr.quality() >= 3 {
-            cache_put(&name, t);
-        }
+    let tracks: Vec<Value> = d["tracks"].as_array().cloned().unwrap_or_default();
+    let all = parse_all(&tracks[..]);
+    if all.first().is_some_and(|f| f.lyr.quality() >= 3) {
+        cache_put(&name, &Value::Array(tracks));
     }
-    Ok(best.map(|(_, f)| f))
+    Ok(all)
 }
 
 /// Человеческое имя провайдера Liriqo (binimum_apple_music → Apple Music)
@@ -580,6 +652,37 @@ pub fn wrap(text: &str, max: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn artist_check() {
+        use super::artist_ok;
+        assert!(artist_ok("TV Girl", "Lovers Rock", "TV Girl"));
+        assert!(artist_ok("TVGirlVEVO", "Lovers Rock", "TV Girl"));
+        // артист в названии чужого канала
+        assert!(artist_ok("Lofi Girl", "ooes - encuéntrame", "ooes"));
+        assert!(artist_ok("Rihanna", "Diamonds", "Rihanna, Kanye West"));
+        assert!(artist_ok("Kanye West & Rihanna", "x", "Rihanna"));
+        // та же песня, другой исполнитель
+        assert!(!artist_ok("Ваня Дмитриенко", "Венера-Юпитер", "Ганвест"));
+        assert!(!artist_ok("Billie Eilish", "Halo", "Beyoncé"));
+        // разные алфавиты — не знаем, верим
+        assert!(artist_ok("Скриптонит", "Положение", "Scriptonite"));
+        assert!(artist_ok("Кто-то", "x", ""));
+    }
+
+    #[test]
+    fn choose_prefers_picked_source() {
+        use super::{choose, Credit, Found, Lyrics};
+        let f = |p: &str, n: usize| Found { lyr: Lyrics::Plain(vec!["a".into(); n]), credit: Credit { provider: p.into(), ..Default::default() } };
+        let mut apple = f("Apple Music", 1);
+        apple.lyr = Lyrics::Synced(vec![super::Line { start: 1.0, end: Some(2.0), text: "a".into(), words: vec![], agent: None, bg: false }]);
+        let all = vec![f("Musixmatch", 2), apple, f("Musixmatch", 3)];
+        assert_eq!(choose(&all, "").unwrap().credit.provider, "Apple Music");
+        assert_eq!(choose(&all, "Musixmatch").unwrap().credit.provider, "Musixmatch");
+        // выбранного нет — лучший
+        assert_eq!(choose(&all, "Spicy Lyrics").unwrap().credit.provider, "Apple Music");
+        assert_eq!(super::options(&all).len(), 2, "по одному на провайдера");
+    }
+
+    #[test]
     fn lrc() {
         let l = super::parse_lrc("[ar:x]\n[00:01.50] a\n[00:03.00][01:00.00] b\n[00:02.00]");
         let v: Vec<_> = l.iter().map(|l| (l.start, l.text.as_str())).collect();
@@ -698,7 +801,7 @@ mod tests {
         let q = super::Query::Meta { artist: "TV Girl".into(), title: "Cigarettes out the Window".into(), dur: 184 };
         for _ in 0..2 {
             let t = std::time::Instant::now();
-            let Some(super::Found { lyr: super::Lyrics::Synced(l), .. }) = super::fetch_liriqo(&q).unwrap() else { panic!("нет текста") };
+            let Some(super::Found { lyr: super::Lyrics::Synced(l), .. }) = super::fetch_liriqo(&q, "TV Girl", "Cigarettes out the Window").unwrap().into_iter().next() else { panic!("нет текста") };
             let agents: std::collections::HashSet<_> = l.iter().filter_map(|l| l.agent.clone()).collect();
             println!("{} строк, агенты {agents:?}, {:?}", l.len(), t.elapsed());
             assert!(agents.len() >= 2);
@@ -708,9 +811,9 @@ mod tests {
     #[test]
     #[ignore]
     fn liriqo_words() {
-        let l = super::fetch_liriqo(&super::Query::Meta { artist: "Eminem".into(), title: "Rap God".into(), dur: 364 }).unwrap().unwrap().lyr;
+        let l = super::fetch_liriqo(&super::Query::Meta { artist: "Eminem".into(), title: "Rap God".into(), dur: 364 }, "Eminem", "Rap God").unwrap().remove(0).lyr;
         assert_eq!(l.quality(), 4);
-        let l = super::fetch_liriqo(&super::Query::Video("HaEYUJ2aRHs".into())).unwrap().unwrap().lyr;
+        let l = super::fetch_liriqo(&super::Query::Video("HaEYUJ2aRHs".into()), "BTS", "Dynamite").unwrap().remove(0).lyr;
         println!("dynamite quality {}", l.quality());
         assert!(l.quality() >= 3);
     }

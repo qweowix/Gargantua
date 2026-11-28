@@ -207,7 +207,7 @@ private fun Root(vm: AppState) {
                         Screen.Rooms -> app.blackhole.ui.RoomsScreen(vm)
                         Screen.Guess -> app.blackhole.ui.GuessScreen(vm)
                         is Screen.Tracks -> TrackList(vm, s.title, s.sub, s.cover, s.tracks) {
-                            app.blackhole.ui.RoundButton(Icons.Rounded.Add, tr("Сохранить", "Save", "Зберегти", "Uložiť")) { vm.go(Screen.Pl(vm.createPlaylist(s.title, s.tracks))) }
+                            app.blackhole.ui.RoundButton(Icons.Rounded.Add, tr("Сохранить", "Save", "Зберегти", "Uložiť")) { vm.saveAsPlaylist(s.title, s.tracks) }
                         }
                     }
                 }

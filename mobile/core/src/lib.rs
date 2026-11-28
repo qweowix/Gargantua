@@ -28,6 +28,8 @@ pub mod spicy;
 pub mod stats;
 #[path = "../../../src/home.rs"]
 pub mod home;
+#[path = "../../../src/wave.rs"]
+pub mod wave;
 #[path = "../../../src/cloud.rs"]
 pub mod cloud;
 #[path = "../../../src/qr.rs"]
